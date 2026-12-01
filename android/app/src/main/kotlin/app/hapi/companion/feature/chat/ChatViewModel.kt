@@ -1,0 +1,3443 @@
+package app.hapi.companion.feature.chat
+
+import androidx.annotation.MainThread
+import app.hapi.companion.feature.chat.attachments.ComposerAttachments
+import app.hapi.companion.feature.chat.attachments.PrepareResult
+import app.hapi.companion.feature.chat.composer.appendSharedText
+import app.hapi.companion.feature.share.PendingShare
+import app.hapi.companion.feature.share.SharedFile
+import app.hapi.companion.feature.share.SharedFileStatus
+import app.hapi.companion.feature.chat.blocks.planProposalMarkdown
+import app.hapi.companion.feature.chat.composer.ChatDrafts
+import app.hapi.companion.feature.chat.composer.MentionSuggestion
+import app.hapi.companion.feature.chat.composer.Mentions
+import app.hapi.companion.feature.chat.composer.PendingSchedule
+import app.hapi.companion.feature.chat.composer.ScheduleSend
+import app.hapi.companion.feature.chat.composer.SlashCommands
+import app.hapi.companion.feature.chat.composer.appendTranscript
+import app.hapi.companion.ui.markdown.MarkdownRenderCache
+import app.hapi.protocol.chat.AgentTextBlock
+import app.hapi.protocol.chat.AgentReasoningBlock
+import app.hapi.protocol.chat.AggregatedAssistantMeta
+import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.sessions.formatReopenError
+import app.hapi.data.api.ApiError
+import app.hapi.data.api.ChatSessionApi
+import app.hapi.data.sse.SseEngine
+import app.hapi.data.sse.SseSubscriptionKey
+import app.hapi.data.sse.SyncEventRouter
+import app.hapi.data.sse.SyncTargets
+import app.hapi.data.store.LastSeenStore
+import app.hapi.data.store.MachineListStore
+import app.hapi.data.store.MessageWindowStore
+import app.hapi.data.store.MessageWindowStores
+import app.hapi.data.store.ChatHistoryPagingState
+import app.hapi.data.store.ScratchlistCreateResult
+import app.hapi.data.store.SessionDetailStore
+import app.hapi.data.store.SessionScratchlist
+import app.hapi.protocol.catalog.CatalogOption
+import app.hapi.protocol.catalog.Flavors
+import app.hapi.protocol.catalog.ModelCatalog
+import app.hapi.protocol.catalog.PermissionMode
+import app.hapi.protocol.catalog.PermissionModes
+import app.hapi.protocol.chat.ChatBlock
+import app.hapi.protocol.chat.NormalizedMessage
+import app.hapi.protocol.chat.ToolGroupBlock
+import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.ToolGroupingOptions
+import app.hapi.protocol.chat.VisibleChatBlock
+import app.hapi.protocol.chat.aggregateResponseGroups
+import app.hapi.protocol.chat.buildVisibleChatBlocks
+import app.hapi.protocol.chat.getInputStringAny
+import app.hapi.protocol.chat.normalizeDecryptedMessage
+import app.hapi.protocol.chat.reduceChatBlocks
+import app.hapi.protocol.window.MessageStatus
+import app.hapi.protocol.window.MessageWindowState
+import app.hapi.protocol.window.MessageViewMode
+import app.hapi.protocol.window.OlderLoadOutcome
+import app.hapi.protocol.window.WindowMessage
+import app.hapi.protocol.window.asWindowMessage
+import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.AttachmentMetadata
+import app.hapi.protocol.wire.CodexModelSummary
+import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.SendMessageRequest
+import app.hapi.protocol.wire.Session
+import app.hapi.protocol.wire.SessionReadState
+import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.SlashCommand
+import app.hapi.protocol.wire.arrayOrNull
+import app.hapi.protocol.wire.objOrNull
+import app.hapi.protocol.wire.stringOrNull
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** Chat top-bar model: title cascade + status + meta line. */
+data class ChatHeaderUi(
+    val title: String,
+    /** "Flavor · machine · worktree/path" meta line; null when nothing known. */
+    val subtitle: String?,
+    /** Raw `metadata.flavor` — drives the brand icon next to the meta line. */
+    val flavor: String? = null,
+    /** Raw custom `metadata.name` (rename-dialog prefill; the title cascade may show more). */
+    val name: String? = null,
+    val active: Boolean,
+    val thinking: Boolean,
+    /** Hub-owned `metadata.translateInput` from the detail (the list summary does not carry it). */
+    val translateInput: Boolean = false,
+)
+
+/** Optimistic-permission UI state layered over the reduced blocks (M3b). */
+enum class PermissionRowOverride {
+    /** Decision POSTed; waiting for the agentState patch to settle it. */
+    Resolving,
+
+    /** The hub said the request is no longer pending (404/409) — benign. */
+    AlreadyHandled,
+}
+/** What [ChatScreen] renders. */
+data class ChatUiState(
+    val sessionId: String,
+    val header: ChatHeaderUi,
+    /** Raw agent flavor id (`claude`, `codex`, …); drives permission button sets. */
+    val flavor: String?,
+    /** Workspace root, for path display in tool cards. */
+    val basePath: String?,
+    val blocks: List<VisibleChatBlock>,
+    /** Per-request optimistic permission state, keyed by request id. */
+    val permissionOverrides: Map<String, PermissionRowOverride>,
+    val hasMore: Boolean,
+    val isLoadingOlder: Boolean,
+    val isSyncingTail: Boolean,
+    /** First sync still running and nothing (snapshot included) to show yet. */
+    val isInitialLoading: Boolean,
+    /** Initial load produced nothing and the last attempt failed → error state. */
+    val loadFailed: Boolean,
+    /** Tail sync warning — the connection/staleness banner. */
+    val warning: String?,
+    /** Bumps on tail-side content changes. */
+    val tailRevision: Long,
+    val historyVersion: Long = 0,
+    val messagesVersion: Long = 0,
+    val requiresLatestReset: Boolean = false,
+    val processSteps: Map<String, Int> = emptyMap(),
+    val readThroughRevision: Long? = null,
+    val renderedReadState: SessionReadState? = null,
+    /** Summed usage metadata per response group, keyed by first-block id. */
+    val messageAggregates: Map<String, AggregatedAssistantMeta> = emptyMap(),
+    /** Context-remaining readout for the composer strip; null until usage arrives. */
+    val contextUsage: ContextUsageIndicator? = null,
+)
+
+/** Composer bar state (M3a). */
+data class ComposerUiState(
+    val text: String,
+    /** A send (or its inactive-session resume) is in flight — spinner on the send button. */
+    val isSending: Boolean,
+    /** A turn is active: long-press send offers Steer; an empty draft shows Stop. */
+    val canSteer: Boolean,
+    /** Local focus intent; does not replace or send the draft. */
+    val focusRequest: Long = 0,
+    val isImportingShare: Boolean = false,
+    /**
+     * Where the caret rests after a VM-driven text change (mention insert,
+     * draft prefill, send-clear) — consumed by the composer when it adopts
+     * external text. `-1` ⇒ the text tail; tracks the live caret otherwise.
+     */
+    val caretPosition: Int = -1,
+)
+
+data class ShareImportFailure(val fileId: String, val status: SharedFileStatus)
+
+/** One row of the queued-messages bar (uninvoked sends). */
+data class QueuedRowUi(
+    val id: String,
+    val localId: String?,
+    val text: String,
+    val attachmentNames: List<String>,
+    val scheduledAt: Long?,
+    /**
+     * Server echo has landed (`id != localId`) and no queued operation is in
+     * flight — Cancel/Edit act only then (web `computeCanCancel`).
+     */
+    val canAct: Boolean,
+    /** Steer offered: turn active, not future-scheduled, actionable. */
+    val canSteer: Boolean,
+    /** Native delivery outcome is unknown; show explicit retry instead of normal Steer. */
+    val indeterminate: Boolean = false,
+)
+
+/** Session config sheet model (M3b switching). */
+data class SessionConfigUi(
+    val flavor: String?,
+    val active: Boolean,
+    /** Terminal-controlled sessions reject config posts with 409. */
+    val controlledByUser: Boolean,
+    /** Raw wire mode; may be outside [permissionModes] (render verbatim). */
+    val permissionMode: String?,
+    /** Catalog modes for this flavor; empty → hide the section (pi). */
+    val permissionModes: List<PermissionMode>,
+    val model: String?,
+    /** null → hide the model section (flavor without a known catalog). */
+    val modelOptions: List<CatalogOption>?,
+    /** True while the codex model catalog loads (sheet shows a spinner row). */
+    val modelOptionsLoading: Boolean,
+    /** Claude `effort` or codex `modelReasoningEffort`, whichever applies. */
+    val effort: String?,
+    /** null → hide the effort section. */
+    val effortOptions: List<CatalogOption>?,
+)
+
+/** One-shot side effects for the screen. */
+sealed interface ChatEvent {
+    /** Resume/reopen returned a different session id — renavigate to it. */
+    data class SessionSuperseded(val sessionId: String) : ChatEvent
+
+    /** The session was deleted — leave the chat screen. */
+    data object SessionDeleted : ChatEvent
+
+    /** Transient failure/notice for a snackbar (resolved to a string at the UI layer). */
+    data class Notice(val notice: ChatNotice) : ChatEvent
+}
+
+/**
+ * Semantic snackbar notices (B-M5a): the ViewModel stays string-free so the
+ * UI layer localizes; `detail` carries server/exception text and, when
+ * present, is shown verbatim (matching the previous `message ?: fallback`
+ * behavior).
+ */
+sealed interface ChatNotice {
+    data object DraftParked : ChatNotice
+    data object ScratchlistFull : ChatNotice
+    data object ScratchlistParkFailed : ChatNotice
+    data object AttachmentsUploading : ChatNotice
+    data object ResumeFailed : ChatNotice
+    data object PiConfigurationPending : ChatNotice
+    data object PiVerificationFailed : ChatNotice
+    data object PiQueueConflict : ChatNotice
+    data object DeliveryNotStaged : ChatNotice
+    data object DeliveryInProgress : ChatNotice
+    data object QueuedEditKeptDraft : ChatNotice
+    data object QueuedEditScheduleDropped : ChatNotice
+    data object ScheduleAttachmentConflict : ChatNotice
+    data object QueuedAlreadyDelivered : ChatNotice
+    data object PermissionAlreadyHandled : ChatNotice
+
+    /** `DELETE` answered 409 — the session is still active (archive first). */
+    data object DeleteConflictActive : ChatNotice
+
+    data class AbortFailed(val detail: String?) : ChatNotice
+    data class RenameFailed(val detail: String?) : ChatNotice
+    data class DeleteFailed(val detail: String?) : ChatNotice
+    data class ReopenFailed(val detail: String?) : ChatNotice
+    data class CancelQueuedFailed(val detail: String?) : ChatNotice
+    data class SteerFailed(val detail: String?) : ChatNotice
+    data class PermissionRequestFailed(val detail: String?) : ChatNotice
+    data class ModelsLoadFailed(val detail: String?) : ChatNotice
+    data class ReadStateFailed(val detail: String?) : ChatNotice
+    data class ConfigUpdateFailed(val detail: String?) : ChatNotice
+    data class TranslateInputFailed(val detail: String?) : ChatNotice
+}
+
+/** A permission decision the UI can request (bodies mirror `PermissionFooter.tsx`). */
+sealed interface PermissionAction {
+    /** Plain allow — `{}` (claude family) or `{"decision":"approved"}` (codex family). */
+    data object Allow : PermissionAction
+
+    /** Claude: `{"allowTools":[…]}`; everyone else: `{"decision":"approved_for_session"}`. */
+    data object AllowForSession : PermissionAction
+
+    /** Claude edit tools: `{"mode":"acceptEdits"}`. */
+    data object AllowAllEdits : PermissionAction
+
+    /** Plain deny — `{}`. */
+    data object Deny : PermissionAction
+
+    /** Codex family: deny with `{"decision":"abort"}`. */
+    data object Abort : PermissionAction
+
+    /** AskUserQuestion: flat `{"<key>": ["label", …]}`. */
+    data class FlatAnswers(val answers: Map<String, List<String>>) : PermissionAction
+
+    /** request_user_input: nested `{"<fieldId>": {"answers": […]}}`. */
+    data class NestedAnswers(val answers: Map<String, List<String>>) : PermissionAction
+}
+
+/**
+ * Per-session chat state machine. The M2 read-only slice (SSE pipe + window +
+ * pipeline, see below) plus the B-M3ab interaction layer:
+ *
+ * - **Composer** ([composer]/[setComposerText]/[sendMessage]): optimistic send
+ *   (`appendOptimistic` → POST → status settle), queue-by-default with an
+ *   explicit steer intent, failed rows retried via [retryFailedMessage];
+ *   `session_inactive` (409) auto-resumes once and retries, following a
+ *   superseding session id with a window seed + draft move +
+ *   [ChatEvent.SessionSuperseded]. Drafts persist per session via [ChatDrafts].
+ * - **Queued bar** ([queuedRows]): uninvoked sends with Cancel (DELETE,
+ *   invoked-race ingested), Edit (cancel + prefill) and Steer (POST steer).
+ * - **Permissions** ([resolvePermission]): flavor-exact approve/deny bodies,
+ *   optimistic [PermissionRowOverride]s settled by the agentState patch.
+ * - **Config** ([config]/[setPermissionMode]/[setModel]/[setEffort]): catalog
+ *   pickers with optimistic detail updates, rolled back to server truth on
+ *   error; codex model catalog fetched per session ([loadModelOptions]).
+ *
+ * B-M3f adds:
+ * - **Attachments** ([attachments], a [ComposerAttachments] tray): picks are
+ *   prepared by the screen (ContentResolver read + image downscale) and
+ *   uploaded immediately; [sendMessage] refuses while any chip is unsettled,
+ *   then rides the Ready set as `SendMessageRequest.attachments` — the
+ *   optimistic row carries them so the user bubble shows thumbnails at once,
+ *   and [retryFailedMessage] re-extracts them from the row's wire content.
+ *   Attachments are NOT part of drafts (v1 simplification vs the web's
+ *   IndexedDB attachment drafts): leaving the chat for good
+ *   ([discardAttachments], holder `onCleared`) drops un-sent chips after a
+ *   best-effort hub delete.
+ *
+ * B-M3ce adds:
+ * - **Slash commands** ([slashSuggestions]/[selectSlashCommand]): `/token`
+ *   composer input opens the dropdown; sources = `metadata.slashCommands`
+ *   names + the lazily-fetched `GET /slash-commands` list (RPC wins dedupe).
+ * - **Dictation hand-off** ([appendDictatedText]): the screen-owned
+ *   `DictationController` emits transcripts; they append via `appendTranscript`.
+ * - **Session ops** ([renameSession]/[deleteSession]/[reopenSession]):
+ *   store-optimistic rename, delete (409-aware) with [ChatEvent.SessionDeleted],
+ *   reopen reusing the supersede path (window seed + draft move +
+ *   [ChatEvent.SessionSuperseded]) and [formatReopenError] for 422s.
+ *
+ * B-M16a adds:
+ * - **Composer mentions** ([mentionSuggestions]/[selectMentionSuggestion]): an
+ *   active `@word` at the composer tail opens the mention dropdown. Sources:
+ *   cached session rows (`matchSessionsForMention` — content gate, scored,
+ *   self-excluded) merged ahead of `GET /files` hits (codex/copilot only,
+ *   limit 50, silent on failure); selection swaps the whole word for the
+ *   suggestion's insert text (Copy-reference prose / flavor `@path` form).
+ *
+ * B-M16b adds:
+ * - **Scheduled send** ([pendingSchedule]/[setPendingSchedule]): the composer
+ *   clock pick (web `ScheduleTimePicker`) resolves `scheduledAt` at the send
+ *   instant inside [sendMessage] (a pending pick downgrades steer to queue),
+ *   absolute picks auto-clear when their instant passes, and the queued
+ *   bar's Edit re-arms a future fire time as a new pick
+ *   (`computeEditPendingSchedule`).
+ *
+ * M2 core (unchanged): owns the session-scope SSE subscription while
+ * [start]ed (dual-subscription model: `HubGraph` owns the global pipe) and
+ * routes engine events into the shared [SyncTargets]; opens the
+ * [MessageWindowStore], activates it, tail-syncs and reconciles queued state;
+ * runs the normalize → reduce → toolGroups pipeline over the window + the
+ * detail's `agentState` on [pipelineDispatcher], throttled to one run per
+ * [pipelineIntervalMs]; stamps the [LastSeenStore] watermark.
+ *
+ * Plain constructor — JVM tests drive it with fake stores and a scripted
+ * transport; Navigation hosts it behind a lifecycle-aware holder.
+ */
+class ChatViewModel(
+    val sessionId: String,
+    private val api: ChatSessionApi,
+    private val sessionStore: SessionDetailStore,
+    private val machineStore: MachineListStore,
+    private val lastSeenStore: LastSeenStore,
+    private val messageWindows: MessageWindowStores,
+    private val sseEngine: SseEngine,
+    syncTargets: SyncTargets,
+    private val scope: CoroutineScope,
+    private val drafts: ChatDrafts? = null,
+    /** Process-wide delivery admission shared with notification workers. */
+    private val piAdmission: PiDeliveryAdmission = PiDeliveryAdmission.inMemory(),
+    /** Canonical hub identity; the admission registry is keyed by hub + session. */
+    private val hubKey: String = "test-hub",
+    /** Durable journal for unresolved Pi configuration mutations. */
+    private val piRecoveryStore: PiConfigurationRecoveryStore? = null,
+    /** null ⇒ scratchlist UI hidden (badge, park) — tests/previews without a store. */
+    private val scratchlist: SessionScratchlist? = null,
+    private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
+    private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
+    private val now: () -> Long = System::currentTimeMillis,
+    /** Web `makeClientSideId('local')` twin; injectable for deterministic tests. */
+    private val localIdGenerator: () -> String = { "local-${UUID.randomUUID()}" },
+    /** Serialized UI event loop; JVM tests inject their UI dispatcher. */
+    uiDispatcher: CoroutineDispatcher = Dispatchers.Main,
+) {
+    // The holder's scope is a Default worker scope, NOT the coordinator's
+    // executor. Share its lifetime, but serialize all history/lifecycle state
+    // with Compose callbacks. Use queued Main (not Main.immediate), so a
+    // synchronous completion cannot clear a job before its handle is assigned.
+    private val uiScope = CoroutineScope(scope.coroutineContext + uiDispatcher)
+    private val workerContext = scope.coroutineContext.minusKey(Job)
+    private val router = SyncEventRouter(syncTargets)
+    private val subscriptionKey = SseSubscriptionKey.Session(sessionId)
+
+    private val windowStore = MutableStateFlow<MessageWindowStore?>(null)
+    private val detailLoadFailed = MutableStateFlow(false)
+
+    private var sseJob: Job? = null
+    private var initJob: Job? = null
+    private var olderJob: Job? = null
+    private var jumpJob: Job? = null
+    private val mutableHistoryPaging = MutableStateFlow(ChatHistoryPagingState())
+    val historyPaging: StateFlow<ChatHistoryPagingState> = mutableHistoryPaging.asStateFlow()
+    private val mutableJumpToken = MutableStateFlow(0L)
+    val jumpToken: StateFlow<Long> = mutableJumpToken.asStateFlow()
+    private val mutableJumpingLatest = MutableStateFlow(false)
+    val jumpingLatest: StateFlow<Boolean> = mutableJumpingLatest.asStateFlow()
+    private var historyObserver: Job? = null
+    private var historyRetryJob: Job? = null
+    private var historyCancellation: Job? = null
+    private var windowModeJob: Job? = null
+    private var historyGate: AtomicBoolean? = null
+    private var historyDemand = false
+    private var readerFollowsTail = true
+    private var transcriptVisible = true
+    internal val inspection = ChatInspectionState()
+    private val transcriptProjection = TranscriptProjection()
+    val reconnecting: StateFlow<Boolean> = sseEngine.reconnecting(subscriptionKey)
+        .stateIn(scope, SharingStarted.Eagerly, false)
+
+    @MainThread
+    internal fun setTranscriptVisible(visible: Boolean) {
+        transcriptVisible = visible
+        if (!visible) {
+            historyDemand = false
+            cancelHistory()
+        }
+    }
+
+    /** The UI calls only after laying out the observed tail in a resumed screen. */
+    @MainThread
+    internal fun markDisplayed(revision: Long?, serverState: SessionReadState?) {
+        val rendered = uiState.value
+        if (!started || !transcriptVisible || !readerFollowsTail || revision == null ||
+            rendered.isSyncingTail || rendered.isInitialLoading || rendered.loadFailed ||
+            rendered.warning != null || rendered.requiresLatestReset) return
+        scope.launch {
+            try { lastSeenStore.markSeen(sessionId, revision, serverState) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { _events.tryEmit(ChatEvent.Notice(ChatNotice.ReadStateFailed(error.message))) }
+        }
+    }
+
+    @MainThread
+    internal fun beginInspection() {
+        jumpJob?.cancel()
+        jumpJob = null
+        mutableJumpingLatest.value = false
+        readingViewportChanged(followsTail = false, needsOlder = false)
+        setTranscriptVisible(false)
+    }
+    private var historyPumpScheduled = false
+    private var lastHistoryLayout: Pair<Long, Boolean>? = null
+    private var lastHistoryEpoch: Long? = null
+    private var started = false
+    private var everStarted = false
+    private var draftJob: Job? = null
+
+    // ------------------------------------------------------------ M3 state --
+
+    /** Composer text + live caret, updated atomically (mirrors the composer's TextFieldValue). */
+    private data class ComposerDraft(
+        val text: String = "",
+        val selectionStart: Int = 0,
+        val selectionEnd: Int = 0,
+    )
+
+    private val composerDraft = MutableStateFlow(ComposerDraft())
+    private val sendInFlight = MutableStateFlow(false)
+    private val importingShare = MutableStateFlow(false)
+    private val draftReady = CompletableDeferred<Unit>()
+    private val importedShares = mutableSetOf<String>()
+    private val importedShareTexts = mutableSetOf<String>()
+    private val importedSharedFiles = mutableSetOf<String>()
+    private val shareImportMutex = Mutex()
+
+    /**
+     * Pending scheduled-send pick (B-M16b, web SessionChat `pendingSchedule`):
+     * null = immediate send; a pick makes the next Send carry
+     * `scheduledAt` resolved at the send instant. Owned here so the queued
+     * bar's Edit can re-arm it ([editQueuedMessage]) and the expiry auto-clear
+     * below survives UI recomposition.
+     */
+    private val mutablePendingSchedule = MutableStateFlow<PendingSchedule?>(null)
+
+    /** The composer clock-button state; collected by [ChatScreen]. */
+    val pendingSchedule: StateFlow<PendingSchedule?> = mutablePendingSchedule.asStateFlow()
+
+    /**
+     * Monotonic revision of the pending-schedule slot (web
+     * `pendingScheduleRevision`): bumped by EVERY schedule interaction —
+     * picks, clears, send-consume clears, expiry auto-clears and edit
+     * restores. Value equality cannot tell a pick from a pick→clear→re-pick
+     * of the same value; the revision can, which is what the queued-edit
+     * restore guard ([editQueuedMessage]) needs.
+     */
+    private val pendingScheduleRevision = AtomicLong(0L)
+
+    /**
+     * Serializes the pending-schedule transition (value swap + expiry
+     * registration) across the Main thread (picker callbacks, send) and the
+     * edit-restore coroutine on the holder's Default scope. Without the lock
+     * an AtomicReference job handle still leaves a window: a restore could
+     * publish pick A, a Main callback could select B before A's expiry job
+     * is stored (B finds no timer to cancel), and A's stale timer would then
+     * clear B at A's deadline — the next Send going out immediately despite
+     * the newer pick. The mutex makes value+timer one critical section; the
+     * revision check inside the timer is the second layer (an obsolete timer
+     * can never clear a newer pick). Guarded by [scheduleMutex].
+     */
+    private val scheduleMutex = Mutex()
+
+    /** Expiry auto-clear job for the current pick; guarded by [scheduleMutex]. */
+    private var pendingScheduleExpiryJob: Job? = null
+
+    /**
+     * Composer attachment tray (B-M3f). The screen feeds prepared picks in
+     * and renders `attachments.items`; [sendMessage] consumes the Ready set.
+     */
+    val attachments = ComposerAttachments(api = api, sessionId = sessionId, scope = scope)
+    private val queuedOpPending = MutableStateFlow(false)
+    private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
+    private val configOpPending = MutableStateFlow(false)
+    // Shared across holders/workers for the same hub/session; not a server lock.
+    private val piGate = piAdmission.gate(hubKey, sessionId)
+    private fun requiresPiVerification(): Boolean = currentFlavor().let { it == null || it == "pi" }
+    private val recoveryStore: PiConfigurationRecoveryStore = piRecoveryStore ?: piAdmission.recoveryStore(hubKey)
+    private fun beginPiConfig(reconcile: Boolean = false): Boolean {
+        if (!piGate.beginConfiguration(reconcile, requiresPiVerification())) return false
+        configOpPending.value = true
+        return true
+    }
+    private fun endPiConfig(unknown: Boolean) {
+        configOpPending.value = false
+        piGate.finishConfiguration(unknown)
+    }
+    private val piGateway = SessionPiConfigurationGateway(
+        sessionId,
+        api,
+        sessionStore,
+        machineCatalog = { machineId ->
+            val response = api.getMachinePiModels(machineId)
+            check(response.success) { response.error ?: "Pi catalog unavailable" }
+            response.availableModels ?: error(response.error ?: "Pi catalog unavailable")
+        },
+        machineId = { piCatalogMachineId() },
+    )
+
+    /** The session's machine, else the one active machine (single-machine setups). */
+    private fun piCatalogMachineId(): String? =
+        currentDetail()?.metadata?.machineId
+            ?: machineStore.machines.value.filter { it.active }.let { machines ->
+                if (machines.size == 1) machines.first().id else null
+            }
+    private val mutablePiConfiguration = MutableStateFlow(PiConfigurationUiState())
+    val piConfiguration: StateFlow<PiConfigurationUiState> = mutablePiConfiguration.asStateFlow()
+    private val unresolvedMutation = MutableStateFlow<PiUnresolvedMutation?>(null)
+    private var piCatalogGeneration = 0
+
+    /** Local ordering of Hub projections and runtime boundaries. */
+    private data class PiObservation(
+        val actual: PiConfigurationActual? = null,
+        val generation: Long = 0,
+        val runtimeGeneration: Long = 0,
+    )
+
+    private val piObservationLock = Any()
+    private var observedPiConfiguration = PiObservation()
+
+    private fun piObservation(): PiObservation = synchronized(piObservationLock) { observedPiConfiguration }
+
+    private val confirmedPiConfiguration = AtomicReference<PiConfigurationActual?>(null)
+
+    private fun samePiPair(a: PiConfigurationActual?, b: PiConfigurationActual?): Boolean =
+        a?.model == b?.model && a?.effort == b?.effort
+
+    private fun markPiConfigurationVerified(actual: PiConfigurationActual) {
+        confirmedPiConfiguration.set(actual)
+        piAdmission.markVerified(hubKey, sessionId)
+    }
+
+    /** A newer observation made the outstanding verification stale. */
+    private fun invalidatePiVerification() {
+        confirmedPiConfiguration.set(null)
+        piAdmission.invalidate(hubKey, sessionId)
+        mutablePiConfiguration.update { state ->
+            val previous = state.result
+            val staleResult = if (previous is PiConfigurationResult.Applied || previous is PiConfigurationResult.Partial) {
+                PiConfigurationResult.Unknown(
+                    PiConfigurationFailure.StaleConfiguration.safeReason(),
+                    observed = state.actual,
+                    failure = PiConfigurationFailure.StaleConfiguration,
+                )
+            } else {
+                previous
+            }
+            state.copy(stale = true, result = staleResult)
+        }
+    }
+
+    private suspend fun loadUnresolvedMutation(): PiUnresolvedMutation? {
+        return try {
+            piAdmission.loadUnresolved(hubKey, sessionId).also { unresolvedMutation.value = it }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Unreadable journal is treated as unresolved (fail closed).
+            piGate.markUnknown()
+            mutablePiConfiguration.update {
+                it.copy(
+                    outcomeUnknown = true,
+                    stale = true,
+                    requiresReconciliation = true,
+                    result = PiConfigurationResult.Unknown(
+                        PiConfigurationFailure.StorageUnavailable.safeReason(),
+                        failure = PiConfigurationFailure.StorageUnavailable,
+                    ),
+                )
+            }
+            throw error
+        }
+    }
+
+    private val piJournal = object : PiConfigurationJournal {
+        override suspend fun record(intent: PiMutationIntent) {
+            val record = PiUnresolvedMutation(
+                stage = intent.stage,
+                requested = intent.model,
+                requestedEffort = intent.effort,
+                baselineModel = intent.baseline.model,
+                baselineEffort = intent.baseline.effort,
+                recordedAtMs = now(),
+            )
+            unresolvedMutation.value = record
+            piAdmission.recordUnresolved(hubKey, sessionId, record)
+            try {
+                recoveryStore.save(sessionId, record)
+            } catch (error: Exception) {
+                // Nothing was dispatched yet; do not leave a spurious journal
+                // entry that would block the next recovery attempt.
+                unresolvedMutation.value = null
+                piAdmission.clearUnresolved(hubKey, sessionId)
+                throw error
+            }
+        }
+
+        override suspend fun clear() {
+            // Durable state is authoritative: if the record cannot be dropped,
+            // the in-memory gate must stay unresolved instead of reporting a
+            // settle that a restart would contradict.
+            recoveryStore.clear(sessionId)
+            unresolvedMutation.value = null
+            piAdmission.clearUnresolved(hubKey, sessionId)
+        }
+    }
+
+    /**
+     * Cheap precheck before consuming the draft. A permit is acquired close
+     * to the POST (after resume/readiness/verification), so a configuration
+     * operation that starts meanwhile still wins and no message is sent.
+     */
+    private fun canStartPiDelivery(): Boolean {
+        if (!requiresPiVerification()) return true
+        return piAdmission.canAttemptDelivery(hubKey, sessionId)
+    }
+
+    /**
+     * Queue/schedule semantics: execution uses configuration effective at
+     * execution time (no per-message pinning). Locally prevent a configuration
+     * change while visible queued work exists or a scheduled message is about
+     * to mature; future scheduled work does not block indefinitely.
+     */
+    private fun piQueueConflictsWithWork(): Boolean {
+        val rows = windowStore.value?.state?.value?.messages.orEmpty()
+        if (rows.any { it.isQueuedForInvocation || it.status == MessageStatus.Queued ||
+                it.status == MessageStatus.Sending || it.status == MessageStatus.Indeterminate }) return true
+        val summary = sessionStore.sessions.value.firstOrNull { it.id == sessionId } ?: return false
+        val next = summary.nextScheduledAt ?: return false
+        return next - now() <= PI_CONFIG_SCHEDULE_GUARD_MS
+    }
+
+    private fun piConfigurationQueueAllowed(): Boolean {
+        val detail = currentDetail() ?: return false
+        if (!detail.active || detail.thinking || sendInFlight.value) return false
+        return !piQueueConflictsWithWork()
+    }
+
+    /**
+     * CFG-02: the inactive-session resume-and-apply guard. Inactivity is the
+     * premise, not a conflict; queued or imminent work still is, because the
+     * resume would run it under a mid-flight configuration change.
+     */
+    private fun piResumeApplyQueueAllowed(): Boolean {
+        val detail = currentDetail() ?: return false
+        if (detail.thinking || sendInFlight.value) return false
+        return !piQueueConflictsWithWork()
+    }
+
+    init {
+        scope.launch {
+            try {
+                val unresolved = loadUnresolvedMutation()
+                if (unresolved != null) {
+                    piGate.markUnknown()
+                    mutablePiConfiguration.update {
+                        it.copy(
+                            pending = false,
+                            outcomeUnknown = true,
+                            stale = true,
+                            requiresReconciliation = true,
+                            result = PiConfigurationResult.Unknown(
+                                PiConfigurationFailure.UnknownOutcome.safeReason(),
+                                observed = PiConfigurationActual(unresolved.baselineModel, unresolved.baselineEffort, false, false),
+                                stage = unresolved.stage,
+                                dispatched = true,
+                                failure = PiConfigurationFailure.UnknownOutcome,
+                            ),
+                        )
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // loadUnresolvedMutation already published a fail-closed state.
+            }
+        }
+        scope.launch {
+            piGate.state.collect { gate ->
+                mutablePiConfiguration.update { it.copy(pending = gate.configuring, outcomeUnknown = gate.unknown,
+                    requiresReconciliation = !gate.verified) }
+            }
+        }
+        scope.launch {
+            sessionStore.sessionDetail(sessionId).collect { detail ->
+                val actual = detail?.takeIf { it.id == sessionId && it.metadata?.flavor == "pi" }?.let {
+                    val model = it.metadata?.piSelectedModel?.takeIf { selected -> it.model == null || selected.modelId == it.model }
+                    PiConfigurationActual(model, it.effort, it.active, it.thinking)
+                }
+                synchronized(piObservationLock) {
+                    val previous = observedPiConfiguration
+                    val runtimeLost = previous.actual?.active == true && actual?.active != true
+                    val pairChanged = !samePiPair(previous.actual, actual)
+                    observedPiConfiguration = PiObservation(
+                        actual = actual,
+                        generation = previous.generation + if (pairChanged || runtimeLost) 1 else 0,
+                        runtimeGeneration = previous.runtimeGeneration + if (runtimeLost) 1 else 0,
+                    )
+                    val confirmed = confirmedPiConfiguration.get()
+                    if (runtimeLost || pairChanged && !samePiPair(confirmed, actual)) {
+                        if (piGate.state.value.verified) invalidatePiVerification()
+                        else confirmedPiConfiguration.set(null)
+                    }
+                    // Thinking, title and other updates can repeat a Hub pair
+                    // that still lags the last native confirmation.
+                    val visible = confirmedPiConfiguration.get()?.takeIf { actual?.active == true }
+                        ?.copy(thinking = actual?.thinking == true) ?: actual
+                    mutablePiConfiguration.update { current ->
+                        val baseline = current.draft?.baseline
+                        current.copy(actual = visible, stale = current.stale ||
+                            (!current.pending && baseline != null && !samePiPair(baseline, visible)))
+                    }
+                }
+            }
+        }
+        scope.launch {
+            reconnecting.collect { reconnectingNow ->
+                if (reconnectingNow) synchronized(piObservationLock) {
+                    // A reconnect/gap can hide a runtime replacement.
+                    if (piGate.state.value.verified) invalidatePiVerification()
+                    confirmedPiConfiguration.set(null)
+                    val previous = observedPiConfiguration
+                    observedPiConfiguration = previous.copy(
+                        generation = previous.generation + 1,
+                        runtimeGeneration = previous.runtimeGeneration + 1,
+                    )
+                }
+            }
+        }
+    }
+    private val composerFocusRequest = MutableStateFlow(0L)
+    private data class CodexPlanOperations(
+        val pendingPlanId: String? = null,
+        val implementedPlanIds: Set<String> = emptySet(),
+        val continuedPlanIds: Set<String> = emptySet(),
+        val errors: Map<String, CodexPlanFailure> = emptyMap(),
+    )
+    private val codexPlanOperations = MutableStateFlow(CodexPlanOperations())
+
+    private sealed interface CodexModels {
+        data object Idle : CodexModels
+        data object Loading : CodexModels
+        data class Loaded(val models: List<CodexModelSummary>) : CodexModels
+        data object Failed : CodexModels
+    }
+
+    private val codexModels = MutableStateFlow<CodexModels>(CodexModels.Idle)
+
+    private sealed interface SlashFetch {
+        data object Idle : SlashFetch
+        data object Loading : SlashFetch
+        data class Loaded(val commands: List<SlashCommand>) : SlashFetch
+        data object Failed : SlashFetch
+    }
+
+    private val slashFetch = MutableStateFlow<SlashFetch>(SlashFetch.Idle)
+    private val sessionOpPending = MutableStateFlow(false)
+    private val translateTogglePending = AtomicBoolean(false)
+    private var featuresRequested = false
+    private val mutableInputTranslationAvailable = MutableStateFlow(false)
+
+    /**
+     * `GET /api/features` `inputTranslation.available` — the hub has a
+     * translation provider. With [ChatHeaderUi.translateInput] it gates the
+     * menu toggle (web: `available || metadata.translateInput === true`, so a
+     * session left on can still be switched off).
+     */
+    val inputTranslationAvailable: StateFlow<Boolean> = mutableInputTranslationAvailable.asStateFlow()
+
+    /** Hub-wide `translateInputByDefault`; sessions without an explicit choice follow it. */
+    private val translateInputByDefault = MutableStateFlow(false)
+
+    private val _events = MutableSharedFlow<ChatEvent>(extraBufferCapacity = 16)
+
+    /** One-shot effects: renavigation on supersede, snackbar notices. */
+    val events: SharedFlow<ChatEvent> = _events.asSharedFlow()
+
+    // Pipeline memo state — touched only inside the single uiState map stage.
+    private val normalizeCache = HashMap<String, NormalizeCacheEntry>()
+    private var previousGroups: List<ToolGroupBlock> = emptyList()
+    internal val markdownCache = MarkdownRenderCache()
+    private var previousMarkdownSources = emptySet<String>()
+
+    private class NormalizeCacheEntry(val source: WindowMessage, val normalized: NormalizedMessage?)
+
+    private data class PipelineInputs(
+        val window: MessageWindowState,
+        val detail: Session?,
+        val summary: SessionSummary?,
+        val machines: List<Machine>,
+        val detailLoadFailed: Boolean,
+        val permissionOverrides: Map<String, PermissionRowOverride>,
+        val translateInputByDefault: Boolean,
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val uiState: StateFlow<ChatUiState> = windowStore
+        .filterNotNull()
+        .flatMapLatest { store ->
+            combine(
+                store.state,
+                sessionStore.sessionDetail(sessionId),
+                summaryFlow(),
+                machineStore.machines,
+                detailLoadFailed,
+                permissionOverrides,
+                translateInputByDefault,
+            ) { values: Array<Any?> -> pipelineInputs(values) }
+        }
+        // The web samples pipeline runs through React batching; here: emit the
+        // first value immediately, then at most one (latest) run per interval.
+        .conflate()
+        .transform { inputs ->
+            emit(inputs)
+            delay(pipelineIntervalMs)
+        }
+        .map(::buildUiState)
+        .flowOn(pipelineDispatcher)
+        .stateIn(scope, SharingStarted.Eagerly, initialState())
+
+    /** Composer bar state (text is VM-owned so drafts and edit-prefill flow through it). */
+    val composer: StateFlow<ComposerUiState> = combine(
+        composerDraft,
+        sendInFlight,
+        sessionStateFlow(),
+        composerFocusRequest,
+        importingShare,
+    ) { draft, sending, session, focusRequest, importing ->
+        ComposerUiState(
+            text = draft.text,
+            isSending = sending,
+            canSteer = session.thinking && session.active,
+            focusRequest = focusRequest,
+            isImportingShare = importing,
+            caretPosition = draft.selectionEnd,
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
+
+    /** Uninvoked sends for the queued bar, ordered like the web (immediate first, then scheduled). */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val queuedRows: StateFlow<List<QueuedRowUi>> = windowStore
+        .filterNotNull()
+        .flatMapLatest { store ->
+            combine(store.state, queuedOpPending, sessionStateFlow()) { window, opPending, session ->
+                buildQueuedRows(window, opPending, session.thinking)
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** Plan availability updates independently of the transcript pipeline. */
+    val codexPlanActions: StateFlow<CodexPlanActions> = combine(
+        sessionStore.sessionDetail(sessionId), codexPlanOperations, sendInFlight, configOpPending,
+    ) { detail, operations, sending, configuring ->
+        buildCodexPlanActions(detail, operations, sending || configuring)
+    }.stateIn(scope, SharingStarted.Eagerly, CodexPlanActions())
+
+    /** Session config sheet model. */
+    val config: StateFlow<SessionConfigUi> = combine(
+        sessionStore.sessionDetail(sessionId),
+        summaryFlow(),
+        codexModels,
+        configOpPending,
+    ) { detail, summary, models, _ ->
+        buildConfigUi(detail, summary, models)
+    }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, CodexModels.Idle))
+
+    /**
+     * Slash-command dropdown rows (B-M3ce): non-empty only while the composer
+     * text is a lone `/token`. Sources: the session's `metadata.slashCommands`
+     * names merged with the `GET /slash-commands` RPC list (fetched lazily on
+     * the first `/`), RPC entries winning dedupe.
+     */
+    val slashSuggestions: StateFlow<List<SlashCommand>> = combine(
+        composerDraft,
+        slashFetch,
+        sessionStore.sessionDetail(sessionId),
+    ) { draft, fetch, detail ->
+        val query = SlashCommands.queryOf(draft.text) ?: return@combine emptyList()
+        val fetched = (fetch as? SlashFetch.Loaded)?.commands
+        SlashCommands.filter(SlashCommands.merge(detail?.metadata?.slashCommands, fetched), query)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * Mention dropdown rows (B-M16a): non-empty only while the composer caret
+     * sits in an active `@word` (web `findActiveWord` rules — see [Mentions];
+     * a selected range suppresses detection). Sources merge like the web
+     * (`[...sessionHits, ...fileHits]`):
+     * - Sessions from the cached list (`matchSessionsForMention`: content
+     *   filter + score, current session excluded, limit 20) — pure client.
+     * - Files via `GET /api/sessions/:id/files` (limit 50) — codex/copilot
+     *   flavors only; RPC failure is silently an empty file leg (web parity).
+     * Each query change restarts the file leg (flatMapLatest = the web's
+     * generation guard); the file leg emits an empty batch BEFORE awaiting
+     * the RPC, so the new query's session hits publish immediately and the
+     * previous query's rows never linger through the request (the web hides
+     * suggestions the moment the input no longer matches).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val mentionSuggestions: StateFlow<List<MentionSuggestion>> = composerDraft
+        .map { Mentions.mentionQueryOf(it.text, it.selectionStart, it.selectionEnd) }
+        .distinctUntilChanged()
+        .flatMapLatest { query ->
+            if (query == null) {
+                flowOf(emptyList())
+            } else {
+                val sessionFlow = sessionStore.sessions
+                    .map { sessions -> Mentions.sessionSuggestions(sessions, query, excludeId = sessionId) }
+                val fileFlow = sessionStore.sessionDetail(sessionId)
+                    .map { detail -> detail?.metadata?.flavor }
+                    .distinctUntilChanged()
+                    .flatMapLatest { flavor ->
+                        if (flavor == null || flavor !in Mentions.FILE_MENTION_FLAVORS) {
+                            flowOf(emptyList())
+                        } else {
+                            flow {
+                                // Invalidate the previous query's rows right away
+                                // (review fix): `combine` can publish this query's
+                                // session hits while the file RPC is in flight.
+                                emit(emptyList())
+                                val files = try {
+                                    val response = api.searchSessionFiles(sessionId, query, Mentions.FILE_SEARCH_LIMIT)
+                                    if (response.success) response.files.orEmpty() else emptyList()
+                                } catch (cancellation: CancellationException) {
+                                    throw cancellation
+                                } catch (_: Exception) {
+                                    emptyList()
+                                }
+                                emit(files.map { Mentions.fileSuggestion(flavor, it) })
+                            }
+                        }
+                    }
+                combine(sessionFlow, fileFlow) { sessionHits, fileHits -> sessionHits + fileHits }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * Entry count for the top-bar scratchlist badge (B-M4d); stays 0 without
+     * a wired store. The store refetches on [start] (open) and on the
+     * `scratchlistUpdatedAt` SSE trigger.
+     */
+    val scratchlistCount: StateFlow<Int> =
+        (scratchlist?.state(sessionId)?.map { it.entries.size } ?: flowOf(0))
+            .stateIn(scope, SharingStarted.Eagerly, 0)
+
+    /** Whether a scratchlist store is wired — gates the badge and park affordances. */
+    val scratchlistEnabled: Boolean = scratchlist != null
+
+    // ------------------------------------------------------------ lifecycle --
+
+    /** Idempotent; the conversation host starts this, the holder calls [stop] on exit. */
+    @MainThread
+    fun start() {
+        if (started) return
+        val preservingHistory = everStarted && (!readerFollowsTail || windowStore.value?.state?.value?.requiresLatestReset == true)
+        started = true
+        everStarted = true
+
+        initJob = uiScope.launch {
+            val store = withContext(workerContext) {
+                messageWindows.open(sessionId).also {
+                    if (preservingHistory) it.setViewMode(MessageViewMode.History) else it.activate()
+                }
+            }
+            windowStore.value = store
+            historyObserver?.cancel()
+            historyObserver = uiScope.launch {
+                store.state.collect { window ->
+                    mutableHistoryPaging.value = mutableHistoryPaging.value.refreshAvailability(window.hasMore)
+                    val epoch = window.epoch
+                    if (epoch != null) {
+                        if (lastHistoryEpoch != null && lastHistoryEpoch != epoch) {
+                            cancelHistory()
+                            mutableJumpToken.value += 1
+                        }
+                        lastHistoryEpoch = epoch
+                    }
+                    scheduleHistoryPump()
+                }
+            }
+
+            // Subscribe only after the window exists: every routed message
+            // event / gap resync then finds a peekable window, and the
+            // collector registers before `subscribe` because the engine's
+            // SharedFlow has zero replay.
+            sseJob = scope.launch {
+                sseEngine.events(subscriptionKey)
+                    .onSubscription { sseEngine.subscribe(subscriptionKey) }
+                    .collect { router.route(subscriptionKey, it) }
+            }
+
+            launch(workerContext) {
+                if (preservingHistory) return@launch
+                runCatching { store.syncTail() }
+                // Now that sends exist, verify optimistic queued rows against
+                // the hub on every chat open (web queued-state reconciliation).
+                runCatching { store.reconcileQueuedState() }
+            }
+            launch(workerContext) { restoreDraft() }
+            if (!featuresRequested) {
+                featuresRequested = true
+                launch(workerContext) { loadFeatures() }
+            }
+            withContext(workerContext) { loadDetail() }
+        }
+
+        // Badge count + SSE-triggered refetches while this chat is on screen.
+        scratchlist?.open(sessionId)
+
+    }
+
+    /** Tears the session pipe down (engine keeps the resume cursor). */
+    @MainThread
+    fun stop() {
+        started = false
+        historyObserver?.cancel()
+        historyObserver = null
+        sseJob?.cancel()
+        sseJob = null
+        initJob?.cancel()
+        cancelHistory()
+        jumpJob?.cancel()
+        jumpJob = null
+        mutableJumpingLatest.value = false
+        flushPendingDraft()
+        sseEngine.unsubscribe(subscriptionKey)
+        sessionStore.releaseDetail(sessionId)
+        scratchlist?.release(sessionId)
+    }
+
+    /**
+     * A debounced draft save cancelled by screen exit would lose the last
+     * keystrokes; flush it on a detached scope — [scope] is torn down right
+     * after [stop] returns (the web analogue is the beforeunload persist).
+     */
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+    private fun flushPendingDraft() {
+        val pending = draftJob?.isActive == true
+        draftJob?.cancel()
+        if (!pending) return
+        val store = drafts ?: return
+        val text = composerDraft.value.text
+        kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
+            runCatching { store.save(sessionId, text) }
+        }
+    }
+
+    /** Initial-load error state → try again (detail + tail). */
+    fun retry() {
+        sseEngine.requestReconnect(subscriptionKey)
+        scope.launch {
+            loadDetail()
+            windowStore.value?.let { store -> runCatching { store.syncTail(ensureAfterCurrent = true) } }
+        }
+    }
+
+    /** Explicit retry/continue. Ordinary paging is driven by viewport coverage. */
+    @MainThread
+    fun loadOlder() {
+        mutableHistoryPaging.value = mutableHistoryPaging.value.resume()
+        historyDemand = true
+        scheduleHistoryPump()
+    }
+
+    @MainThread
+    fun readingViewportChanged(followsTail: Boolean, needsOlder: Boolean) {
+        if (!transcriptVisible) return
+        val changed = readerFollowsTail != followsTail
+        readerFollowsTail = followsTail
+        historyDemand = needsOlder
+        val store = windowStore.value
+        if (changed && !mutableJumpingLatest.value && store != null) {
+            if (followsTail && store.state.value.requiresLatestReset) { jumpToLatest(); return }
+            val previous = windowModeJob
+            windowModeJob = uiScope.launch {
+                previous?.join()
+                withContext(workerContext) {
+                    store.setViewMode(if (followsTail) MessageViewMode.Tail else MessageViewMode.History)
+                }
+            }
+        }
+        if (!needsOlder && (olderJob != null || mutableHistoryPaging.value.phase == ChatHistoryPagingState.Phase.Retrying)) {
+            cancelHistory()
+        }
+        scheduleHistoryPump()
+    }
+
+    @MainThread
+    fun historyLaidOut(version: Long, madeProgress: Boolean) {
+        val old = lastHistoryLayout
+        lastHistoryLayout = version to (madeProgress || (old?.first == version && old.second))
+        acknowledgeHistoryLayout()
+    }
+
+    private fun acknowledgeHistoryLayout() {
+        val layout = lastHistoryLayout ?: return
+        val old = mutableHistoryPaging.value
+        val next = old.laidOut(layout.first, layout.second)
+        mutableHistoryPaging.value = next
+        if (next != old) scheduleHistoryPump()
+    }
+
+    private fun scheduleHistoryPump() {
+        if (historyPumpScheduled) return
+        historyPumpScheduled = true
+        uiScope.launch {
+            yield()
+            historyPumpScheduled = false
+            pumpHistory()
+        }
+    }
+
+    private fun pumpHistory() {
+        val store = windowStore.value ?: return
+        val window = store.state.value
+        if (!started || !transcriptVisible || mutableJumpingLatest.value || !historyDemand || !window.hasMore ||
+            window.isSyncingTail || window.isLoadingMore || olderJob != null ||
+            mutableHistoryPaging.value.phase != ChatHistoryPagingState.Phase.Idle) return
+        val request = mutableHistoryPaging.value.begin()
+        mutableHistoryPaging.value = request
+        val gate = AtomicBoolean(true)
+        historyGate = gate
+        val cancellation = historyCancellation
+        val modeChange = windowModeJob
+        olderJob = uiScope.launch {
+            cancellation?.join()
+            modeChange?.join()
+            if (!gate.get()) return@launch
+            val outcome = withContext(workerContext) { store.fetchOlder(onBeforeApply = { gate.get() }) }
+            if (mutableHistoryPaging.value.generation != request.generation) return@launch
+            olderJob = null
+            historyGate = null
+            mutableHistoryPaging.value = mutableHistoryPaging.value.received(outcome, request.generation)
+            acknowledgeHistoryLayout()
+            // Tail sync may have completed while olderJob blocked observer
+            // pumps. An invalidated page has no layout callback to wake us.
+            if (outcome == OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated) ||
+                outcome == OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.EpochReset)) {
+                scheduleHistoryPump()
+            }
+            mutableHistoryPaging.value.retryDelayMillis?.let { milliseconds ->
+                historyRetryJob = uiScope.launch {
+                    delay(milliseconds)
+                    mutableHistoryPaging.value = mutableHistoryPaging.value.retryElapsed(request.generation)
+                    scheduleHistoryPump()
+                }
+            }
+        }
+    }
+
+    private fun cancelHistory() {
+        historyGate?.set(false)
+        historyGate = null
+        olderJob?.cancel()
+        olderJob = null
+        historyRetryJob?.cancel()
+        historyRetryJob = null
+        mutableHistoryPaging.value = mutableHistoryPaging.value.cancel()
+        lastHistoryLayout = null
+        windowStore.value?.let { store ->
+            val previous = historyCancellation
+            historyCancellation = uiScope.launch {
+                previous?.join()
+                withContext(workerContext) { store.cancelOlderLoad() }
+            }
+        }
+    }
+
+    @MainThread
+    fun jumpToLatest() {
+        if (!started || mutableJumpingLatest.value) return
+        val store = windowStore.value ?: return
+        cancelHistory()
+        historyDemand = false
+        mutableJumpingLatest.value = true
+        val cancellation = historyCancellation
+        val modeChange = windowModeJob
+        jumpJob = uiScope.launch {
+            cancellation?.join()
+            modeChange?.join()
+            if (store.state.value.requiresLatestReset) {
+                withContext(workerContext) { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) }
+            }
+            if (!started) return@launch
+            if (store.state.value.requiresLatestReset) {
+                mutableJumpingLatest.value = false
+                jumpJob = null
+                return@launch
+            }
+            withContext(workerContext) { store.setViewMode(MessageViewMode.Tail) }
+            mutableJumpingLatest.value = false
+            jumpJob = null
+            readerFollowsTail = true
+            mutableJumpToken.value += 1
+        }
+    }
+
+    private suspend fun loadDetail() {
+        try {
+            val detail = sessionStore.loadSessionDetail(sessionId)
+            // A read that completes after this conversation was released (the
+            // holder navigated away) or superseded must not drive any more
+            // work for it — the store already discarded the response.
+            if (!started) return
+            detailLoadFailed.value = false
+            if (detail.metadata?.flavor == "pi" && !piGate.state.value.verified && !piGate.state.value.unknown) {
+                reconcilePiConfiguration()
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            if (started) detailLoadFailed.value = true
+        }
+    }
+
+    // ------------------------------------------------------------- composer --
+
+    fun setComposerText(text: String) = setComposerText(text, text.length)
+
+    /**
+     * [setComposerText] with an explicit resting caret (mention insert lands
+     * mid-draft); every other programmatic set rests at the tail. The caret
+     * only moves when the text actually changes, so a same-text call never
+     * teleports the user's caret.
+     */
+    private fun setComposerText(text: String, caret: Int) {
+        if (importingShare.value) return
+        // Fetch the RPC command list on the transition INTO slash mode (the
+        // web refetches when the menu opens) — not on every keystroke, so a
+        // wedged CLI cannot be hammered while the user types a command.
+        val enteredSlashMode = SlashCommands.queryOf(text) != null &&
+            SlashCommands.queryOf(composerDraft.value.text) == null
+        if (text != composerDraft.value.text) {
+            composerDraft.value = ComposerDraft(text, caret, caret)
+        }
+        if (enteredSlashMode) loadSlashCommands()
+        draftJob?.cancel()
+        val store = drafts ?: return
+        draftJob = scope.launch {
+            delay(draftSaveDebounceMs)
+            runCatching { store.save(sessionId, text) }
+        }
+    }
+
+    /**
+     * User edit from the composer's TextFieldValue — one atomic text+caret
+     * update, so detection never observes a transient text/selection mix.
+     */
+    fun onComposerChange(text: String, selectionStart: Int, selectionEnd: Int) {
+        if (importingShare.value) return
+        // Fetch the RPC command list on the transition INTO slash mode (the
+        // web refetches when the menu opens) — not on every keystroke, so a
+        // wedged CLI cannot be hammered while the user types a command.
+        val enteredSlashMode = SlashCommands.queryOf(text) != null &&
+            SlashCommands.queryOf(composerDraft.value.text) == null
+        composerDraft.value = ComposerDraft(text, selectionStart, selectionEnd)
+        if (enteredSlashMode) loadSlashCommands()
+        draftJob?.cancel()
+        val store = drafts ?: return
+        draftJob = scope.launch {
+            delay(draftSaveDebounceMs)
+            runCatching { store.save(sessionId, text) }
+        }
+    }
+
+    /**
+     * Raw text swap for paths that must bypass [setComposerText]'s guards
+     * (share import) or skip its draft debounce (send-clear, prefill
+     * restore) — keeps the caret resting at the tail.
+     */
+    private fun replaceComposerTextRaw(text: String) {
+        if (text == composerDraft.value.text) return
+        val tail = text.length
+        composerDraft.value = ComposerDraft(text, tail, tail)
+    }
+
+    /** Commit the latest keystrokes before a share picker can reopen this session under a new ID. */
+    suspend fun persistComposerDraft() {
+        draftReady.await()
+        draftJob?.cancelAndJoin()
+        drafts?.save(sessionId, composerDraft.value.text)
+    }
+
+    /** Caller is the chat entry's Main-thread effect; cancellation preserves the inbox batch. */
+    suspend fun importShare(
+        share: PendingShare,
+        complete: suspend (ShareImportFailure?) -> Unit = {},
+        prepare: suspend (SharedFile) -> PrepareResult,
+    ): ShareImportFailure? = shareImportMutex.withLock {
+        check(share.canImport)
+        importingShare.value = true
+        try {
+            if (share.id in importedShares) {
+                complete(null)
+                return@withLock null
+            }
+            draftReady.await()
+            draftJob?.cancelAndJoin()
+            if (share.text.isNotBlank() && share.id !in importedShareTexts) {
+                val appended = drafts?.appendSharedText(sessionId, share.id, composerDraft.value.text, share.text)
+                    ?: appendSharedText(composerDraft.value.text, share.text)
+                replaceComposerTextRaw(appended)
+                importedShareTexts += share.id
+            }
+            for (file in share.files) {
+                if (file.id in importedSharedFiles) continue
+                when (val result = prepare(file)) {
+                    is PrepareResult.Ready -> {
+                        attachments.add(result.attachment)
+                        importedSharedFiles += file.id
+                    }
+                    is PrepareResult.TooLarge -> return@withLock ShareImportFailure(file.id, SharedFileStatus.TooLarge).also { complete(it) }
+                    is PrepareResult.Unreadable -> return@withLock ShareImportFailure(file.id, SharedFileStatus.Unreadable).also { complete(it) }
+                }
+            }
+            importedShares += share.id
+            complete(null)
+            composerFocusRequest.value += 1
+            null
+        } finally {
+            importingShare.value = false
+        }
+    }
+
+    /** Dictation transcript arrived: append with a space separator (web `appendTranscript`). */
+    fun appendDictatedText(transcript: String) {
+        setComposerText(appendTranscript(composerDraft.value.text, transcript))
+    }
+
+    /**
+     * Scratchlist "Send to composer" (B-M4d): insert [text] into the composer
+     * — an empty composer takes it verbatim, an existing draft keeps its
+     * words and the entry lands on a new line (the entry itself stays on the
+     * scratchlist, like the web's promote-to-composer).
+     */
+    fun insertComposerText(text: String) {
+        if (text.isBlank()) return
+        val current = composerDraft.value.text
+        setComposerText(if (current.isBlank()) text else "${current.trimEnd()}\n$text")
+    }
+
+    /**
+     * Scratchlist "Park from composer" (B-M4d): the current draft becomes a
+     * scratchlist entry and the composer clears (store-optimistic; the
+     * composer clears only after the hub accepts, so a failed park cannot
+     * lose the draft).
+     */
+    fun parkComposerDraft() {
+        val store = scratchlist ?: return
+        val text = composerDraft.value.text
+        if (text.isBlank()) return
+        scope.launch {
+            when (val result = store.createEntry(sessionId, text)) {
+                is ScratchlistCreateResult.Created -> {
+                    // Clear only when the draft is still what we parked (the
+                    // operator may have kept typing while the POST ran).
+                    if (composerDraft.value.text == text) setComposerText("")
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.DraftParked))
+                }
+                ScratchlistCreateResult.AtCap ->
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistFull))
+                is ScratchlistCreateResult.Failed ->
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ScratchlistParkFailed))
+            }
+        }
+    }
+
+    /** Dropdown tap: replace the slash token with `/name ` ready for arguments. */
+    fun selectSlashCommand(command: SlashCommand) {
+        setComposerText("/${command.name} ")
+    }
+
+    /**
+     * Mention dropdown tap: replace the active `@word` at the composer caret
+     * with the suggestion's insert text (web `applySuggestion` — whole-word
+     * swap + trailing space, cursor landing after the insertion). Replacing
+     * the word closes the menu.
+     */
+    fun selectMentionSuggestion(suggestion: MentionSuggestion) {
+        val draft = composerDraft.value
+        val edit = Mentions.applySuggestion(draft.text, draft.selectionStart, draft.selectionEnd, suggestion.insertText)
+        setComposerText(edit.text, edit.cursorPosition)
+    }
+
+    /**
+     * Schedule-picker selection / clock-button clear (B-M16b). Mirrors the
+     * web SessionChat `updatePendingSchedule`: every call — including clears
+     * — bumps [pendingScheduleRevision], and absolute picks also arm an
+     * expiry auto-clear (a pick whose instant passes stops highlighting the
+     * clock instead of silently scheduling into the past; a within-grace
+     * past pick — still valid at validation time — clears immediately, the
+     * web's exact `remaining <= 0` behavior). Presets are send-relative and
+     * never expire on a timer.
+     *
+     * Mutual exclusion (wire: `scheduledAt` excludes attachments): arming a
+     * pick while the tray holds any chip is REJECTED here. The clock button
+     * disables with a non-empty tray, but the picker panel can stay open
+     * across an attachment add and the share-import path can drop a file in
+     * while a pick is armed — the ViewModel transition is the gate the UI
+     * gates only mirror; [sendMessage] validates again before consuming.
+     * Clearing is always allowed.
+     */
+    fun setPendingSchedule(pending: PendingSchedule?) {
+        // Fast path: apply inline while uncontended so UI callbacks (and the
+        // JVM tests driving them) stay synchronous. When the edit-restore
+        // coroutine holds the lock, queue behind it on the holder scope.
+        if (scheduleMutex.tryLock()) {
+            try {
+                applyPendingScheduleLocked(pending)
+            } finally {
+                scheduleMutex.unlock()
+            }
+        } else {
+            scope.launch { scheduleMutex.withLock { applyPendingScheduleLocked(pending) } }
+        }
+    }
+
+    /**
+     * The transition itself — caller must hold [scheduleMutex]. Atomic by
+     * construction: the value swap, the revision bump and the expiry-job
+     * registration happen with no interleaving point between them.
+     */
+    private fun applyPendingScheduleLocked(pending: PendingSchedule?) {
+        if (pending != null && attachments.items.value.isNotEmpty()) return
+        pendingScheduleExpiryJob?.cancel()
+        pendingScheduleExpiryJob = null
+        mutablePendingSchedule.value = pending
+        val armedRevision = pendingScheduleRevision.incrementAndGet()
+        if (!ScheduleSend.shouldAutoClearPendingSchedule(pending)) return
+        val ms = (pending as PendingSchedule.Absolute).ms
+        val remaining = ms - now()
+        if (remaining <= 0) {
+            mutablePendingSchedule.value = null
+            return
+        }
+        pendingScheduleExpiryJob = scope.launch {
+            delay(remaining)
+            // Revision guard: only the timer armed by the CURRENT pick may
+            // clear it. A timer that lost a race (or an obsolete restore)
+            // sees a newer revision and no-ops instead of clobbering.
+            scheduleMutex.withLock {
+                if (pendingScheduleRevision.get() != armedRevision) return@withLock
+                mutablePendingSchedule.value = null
+                pendingScheduleRevision.incrementAndGet()
+            }
+        }
+    }
+
+    /**
+     * `GET /slash-commands` once per screen (near-static list; a failed fetch
+     * retries on the next `/`). RPC failure is silent — the metadata names
+     * still populate the menu, like the web's builtin fallback.
+     */
+    private fun loadSlashCommands() {
+        if (slashFetch.value is SlashFetch.Loading || slashFetch.value is SlashFetch.Loaded) return
+        slashFetch.value = SlashFetch.Loading
+        scope.launch {
+            slashFetch.value = try {
+                val response = api.getSlashCommands(sessionId)
+                val commands = response.commands
+                if (response.success && commands != null) SlashFetch.Loaded(commands) else SlashFetch.Failed
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                SlashFetch.Failed
+            }
+        }
+    }
+
+    /**
+     * Submit the composer. Delivery defaults to durable queue; [steer] is the
+     * explicit long-press intent that delivers into the active turn
+     * (`deliveryMode: "steer"` — `messageDelivery.ts` semantics; attachments
+     * may ride a steer, only `scheduledAt` excludes them).
+     *
+     * Ready attachments are consumed into `SendMessageRequest.attachments`;
+     * an unsettled chip (uploading/failed) blocks the send with a notice.
+     * Text may be empty when attachments exist (wire: text OR attachments).
+     *
+     * B-M16b: a pending schedule resolves here, at the send instant (web
+     * `resolvePendingSchedule(pending, Date.now())`) — presets are relative to
+     * the Send tap. A pending pick also downgrades a steer long-press to
+     * queue: the wire forbids `scheduledAt` + steer and the web forces the
+     * send intent to 'default' while a schedule is pending. The pick is
+     * cleared with the draft once the send consumes it.
+     */
+    fun sendMessage(steer: Boolean = false) {
+        if (!canStartPiDelivery()) {
+            _events.tryEmit(ChatEvent.Notice(piBlockedNotice()))
+            return
+        }
+        if (sendInFlight.value || importingShare.value) return
+        if (attachments.hasUnsettled()) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.AttachmentsUploading))
+            return
+        }
+        val text = composerDraft.value.text.trim()
+        val scheduledAt = ScheduleSend.resolvePendingSchedule(mutablePendingSchedule.value, now())
+        // Mutual exclusion, checked BEFORE durable staging: a scheduled send
+        // cannot carry attachments, and the tray/text stay recoverable.
+        if (scheduledAt != null && attachments.items.value.isNotEmpty()) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.ScheduleAttachmentConflict))
+            return
+        }
+        // Snapshot, do not consume: staging the optimistic row is the durable
+        // handoff point. A cancellation before it leaves text/tray/schedule.
+        val attachmentMetadata = attachments.readyMetadata()
+        if (text.isEmpty() && attachmentMetadata == null) return
+        val attachmentIds = attachmentMetadata?.mapTo(mutableSetOf()) { it.id }.orEmpty()
+        val deliveryMode = if (steer && scheduledAt == null) "steer" else "queue"
+        val localId = localIdGenerator()
+        val createdAt = now()
+        // R12: the composer may keep typing while staging runs. Only clear the
+        // exact snapshot this send consumed.
+        val rawTextAtSend = composerDraft.value.text
+        val scheduleAtSend = mutablePendingSchedule.value
+        sendInFlight.value = true
+        val deliveryJob = scope.launch {
+            try {
+                // A scheduled /clear|/new goes out as a queued message like any
+                // other scheduled text (web gates the shortcut the same way).
+                if (attachmentMetadata == null && scheduledAt == null &&
+                    (text == "/clear" || text == "/new") &&
+                    sessionStore.sessionDetail(sessionId).first()?.metadata?.capabilities?.concurrentClients == true) {
+                    try {
+                        val result = api.clearConversation(sessionId)
+                        replaceComposerTextRaw("")
+                        setPendingSchedule(null)
+                        drafts?.let { runCatching { it.clear(sessionId) } }
+                        _events.tryEmit(ChatEvent.SessionSuperseded(result.sessionId))
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: Exception) {
+                        _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(error.message)))
+                    }
+                    return@launch
+                }
+                performSend(
+                    text = text,
+                    localId = localId,
+                    createdAt = createdAt,
+                    deliveryMode = deliveryMode,
+                    attachments = attachmentMetadata,
+                    scheduledAt = scheduledAt,
+                    isRetry = false,
+                    onStaged = {
+                        // Durable row + snapshot are in place; only now consume
+                        // the visible composer state, and only when it still is
+                        // the snapshot this send consumed (R12). Newer text
+                        // keeps its own debounced save untouched.
+                        if (composerDraft.value.text == rawTextAtSend) {
+                            replaceComposerTextRaw("")
+                            draftJob?.cancel()
+                            drafts?.let { runCatching { it.clearIfUnchanged(sessionId, rawTextAtSend) } }
+                        }
+                        if (mutablePendingSchedule.value == scheduleAtSend) setPendingSchedule(null)
+                        attachments.clearReady(attachmentIds)
+                    },
+                )
+            } finally {
+                sendInFlight.value = false
+            }
+        }
+        deliveryJob.invokeOnCompletion { sendInFlight.value = false }
+    }
+
+    /**
+     * The screen is going away for good (holder `onCleared`, not a config
+     * change): un-sent uploads are discarded after a best-effort hub delete.
+     * Attachments deliberately do not persist in drafts v1.
+     */
+    fun discardAttachments() {
+        attachments.discardAllDetached()
+    }
+
+    /** Tap-to-retry on a failed optimistic row: re-fires the send with the same localId. */
+    fun retryFailedMessage(localId: String) {
+        if (!canStartPiDelivery()) {
+            _events.tryEmit(ChatEvent.Notice(piBlockedNotice()))
+            return
+        }
+        if (sendInFlight.value) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryInProgress))
+            return
+        }
+        val deliveryJob = scope.launch {
+            val store = withTimeoutOrNull(PI_WINDOW_READY_TIMEOUT_MS) { awaitWindowStore() }
+            if (store == null) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryNotStaged))
+                return@launch
+            }
+            val row = store.state.value.messages
+                .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
+                ?: return@launch
+            val payload = sendPayloadOf(row) ?: return@launch
+            performSend(
+                text = payload.text,
+                localId = localId,
+                createdAt = row.createdAt,
+                // A retry cannot prove the original turn is still live —
+                // steer degrades to queue (web `getRetryDeliveryMode`).
+                deliveryMode = "queue",
+                attachments = payload.attachments,
+                scheduledAt = row.wire.scheduledAt,
+                isRetry = true,
+            )
+        }
+    }
+
+    private class SendPayload(val text: String, val attachments: List<AttachmentMetadata>?)
+
+    /** Extract text + attachments from an optimistic user row's wire content. */
+    private fun sendPayloadOf(row: WindowMessage): SendPayload? {
+        val inner = row.wire.content.objOrNull?.get("content").objOrNull ?: return null
+        val text = inner["text"].stringOrNull ?: return null
+        val attachments = inner["attachments"].arrayOrNull?.let { array ->
+            runCatching {
+                HapiJson.decodeFromJsonElement(ListSerializer(AttachmentMetadata.serializer()), array)
+            }.getOrNull()
+        }?.takeIf { it.isNotEmpty() }
+        return SendPayload(text, attachments)
+    }
+
+    private suspend fun performSend(
+        text: String,
+        localId: String,
+        createdAt: Long,
+        deliveryMode: String,
+        attachments: List<AttachmentMetadata>? = null,
+        scheduledAt: Long? = null,
+        isRetry: Boolean,
+        onStaged: suspend () -> Unit = {},
+    ) {
+        // Wire constraint (SendMessageRequestSchema): scheduled sends exclude
+        // attachments (and steer). No Android surface can produce the combo
+        // today — this trips loudly if a scheduled-send UI ever forgets it.
+        check(scheduledAt == null || attachments.isNullOrEmpty()) {
+            "scheduled sends cannot carry attachments"
+        }
+        sendInFlight.value = true
+        try {
+            val store = withTimeoutOrNull(PI_WINDOW_READY_TIMEOUT_MS) { awaitWindowStore() }
+            if (store == null) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryNotStaged))
+                return
+            }
+            val staged = if (isRetry) {
+                store.updateStatus(localId, MessageStatus.Sending)
+            } else {
+                store.appendOptimistic(
+                    localId = localId,
+                    text = text,
+                    attachments = attachments,
+                    scheduledAt = scheduledAt,
+                    deliveryMode = deliveryMode,
+                    createdAt = createdAt,
+                )
+            }
+            if (!staged) {
+                // R12: do not clear the composer/draft or POST when the
+                // handoff snapshot could not be published. The message stays
+                // recoverable in the composer (definite non-dispatch).
+                if (isRetry) store.updateStatus(localId, MessageStatus.Failed) else store.removeMessage(localId)
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.DeliveryNotStaged))
+                return
+            }
+            // The optimistic row is durably persisted. Only a caller with
+            // unsaved composer input consumes it here.
+            onStaged()
+            val request = SendMessageRequest(
+                text = text,
+                localId = localId,
+                attachments = attachments,
+                scheduledAt = scheduledAt,
+                deliveryMode = deliveryMode,
+            )
+            if (requiresPiVerification()) {
+                sendPiWithAdmission(store, request, localId, text, isRetry)
+            } else {
+                sendWithLegacyResume(store, request, localId)
+            }
+        } finally {
+            sendInFlight.value = false
+        }
+    }
+
+    /** Queued while a turn is active, sent otherwise (web onMutate successStatus). */
+    private fun successStatus(): MessageStatus =
+        if (currentSessionState().thinking) MessageStatus.Queued else MessageStatus.Sent
+
+    /** Non-Pi behavior: attempt, then follow the established resume path on 409. */
+    private suspend fun sendWithLegacyResume(
+        store: MessageWindowStore,
+        request: SendMessageRequest,
+        localId: String,
+    ) {
+        try {
+            api.sendMessage(sessionId, request)
+            store.updateStatus(localId, successStatus())
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            if (error.isSessionInactive()) {
+                resumeAndRetryLegacy(store, request, localId)
+            } else {
+                settleSendFailure(store, localId, error)
+            }
+        }
+    }
+
+    /**
+     * Pi delivery: preflight an inactive session, resume exactly once, wait
+     * for bounded native readiness and verify the effective pair under the
+     * shared admission permit. No message POST happens before target identity
+     * and runtime verification.
+     */
+    private suspend fun sendPiWithAdmission(
+        initialStore: MessageWindowStore,
+        request: SendMessageRequest,
+        localId: String,
+        text: String,
+        isRetry: Boolean,
+    ) {
+        var targetStore = initialStore
+        var targetId = sessionId
+        var resumed = false
+        var supersededTo: String? = null
+        try {
+            val detail = runCatching { sessionStore.loadSessionDetail(targetId) }
+                .getOrNull() ?: currentDetail()
+            if (detail?.active == false) {
+                val resolved = resumePiTarget(targetStore, localId)
+                if (resolved == null) {
+                    failPiDelivery(targetStore, localId, ChatNotice.ResumeFailed, text, isRetry)
+                    return
+                }
+                targetId = resolved
+                targetStore = targetWindowStore(targetId, initialStore)
+                supersededTo = targetId.takeIf { it != sessionId }
+                resumed = true
+            }
+
+            while (true) {
+                val permit = piAdmission.tryAcquireChatDelivery(hubKey, targetId)
+                if (permit == null) {
+                    failPiDelivery(targetStore, localId, ChatNotice.PiConfigurationPending, text, isRetry)
+                    return
+                }
+                try {
+                    if (!verifyPiDeliveryTarget(targetId)) {
+                        failPiDelivery(targetStore, localId, ChatNotice.PiVerificationFailed, text, isRetry)
+                        return
+                    }
+                    try {
+                        api.sendMessage(targetId, request)
+                        targetStore.updateStatus(localId, successStatus())
+                        return
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: Exception) {
+                        if (!resumed && error.isSessionInactive()) {
+                            // The verified runtime exited before accepting the
+                            // message. This 409 proves the POST was rejected;
+                            // resume once and retry after fresh verification.
+                            val resolved = resumePiTarget(targetStore, localId)
+                            if (resolved == null) {
+                                failPiDelivery(targetStore, localId, ChatNotice.ResumeFailed, text, isRetry)
+                                return
+                            }
+                            targetId = resolved
+                            targetStore = targetWindowStore(targetId, initialStore)
+                            supersededTo = targetId.takeIf { it != sessionId }
+                            resumed = true
+                            continue
+                        }
+                        settleSendFailure(targetStore, localId, error)
+                        return
+                    }
+                } finally {
+                    permit.release()
+                }
+            }
+        } finally {
+            supersededTo?.let { _events.tryEmit(ChatEvent.SessionSuperseded(it)) }
+        }
+    }
+
+    /**
+     * R02: a definite rejection (request never dispatched) is an ordinary
+     * failure with an ordinary retry. A timeout, interrupted request or 5xx
+     * may have been accepted, so it becomes `Indeterminate`: no automatic or
+     * one-tap resend, only explicit reconciliation.
+     */
+    private suspend fun settleSendFailure(store: MessageWindowStore, localId: String, error: Exception) {
+        if (isDefinitelyNotDispatched(error)) {
+            store.updateStatus(localId, MessageStatus.Failed)
+        } else {
+            store.markIndeterminate(listOf(localId))
+        }
+    }
+
+    private fun isDefinitelyNotDispatched(error: Throwable): Boolean {
+        val api = generateSequence(error) { it.cause }.filterIsInstance<ApiError>().firstOrNull()
+        if (api != null) {
+            // 4xx responses are produced before the hub dispatches the
+            // message; 401/403 are middleware, 429 pre-dispatch throttling.
+            // 408 is a timeout and may have followed a forwarded request.
+            return api.status in 400..499 && api.status != 408
+        }
+        return generateSequence(error) { it.cause }.any {
+            it is java.net.UnknownHostException ||
+                it is java.net.ConnectException ||
+                it is javax.net.ssl.SSLHandshakeException ||
+                it is javax.net.ssl.SSLPeerUnverifiedException
+        }
+    }
+
+    private suspend fun failPiDelivery(
+        store: MessageWindowStore,
+        localId: String,
+        notice: ChatNotice,
+        text: String,
+        isRetry: Boolean,
+    ) {
+        store.updateStatus(localId, MessageStatus.Failed)
+        _events.tryEmit(ChatEvent.Notice(notice))
+        if (!isRetry && composerDraft.value.text.isBlank() && text.isNotBlank()) {
+            replaceComposerTextRaw(text)
+        }
+    }
+
+    /**
+     * One authorized resume request. Ambiguous failures are not retried; the
+     * failed row and localId stay recoverable.
+     */
+    private suspend fun resumePiTarget(store: MessageWindowStore, localId: String): String? {
+        val targetSessionId = try {
+            api.resumeSession(sessionId, currentDetail()?.permissionMode).sessionId
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+            return null
+        }
+        if (targetSessionId.isBlank()) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+            return null
+        }
+
+        if (targetSessionId != sessionId) {
+            messageWindows.seed(sessionId, targetSessionId)
+            val targetStore = messageWindows.open(targetSessionId)
+            val optimisticRow = store.state.value.messages.firstOrNull { it.localId == localId }
+            if (optimisticRow != null) {
+                targetStore.appendOptimistic(optimisticRow)
+                store.removeMessage(localId)
+            }
+            drafts?.let { runCatching { it.move(sessionId, targetSessionId) } }
+            piAdmission.invalidate(hubKey, targetSessionId)
+        } else {
+            // Same id is not proof the runtime survived: recreate verification.
+            piAdmission.invalidate(hubKey, targetSessionId)
+        }
+        sessionStore.updateDetailLocal(targetSessionId) { it.copy(active = true) }
+        sessionStore.scheduleRefresh()
+        return targetSessionId
+    }
+
+    private suspend fun targetWindowStore(targetSessionId: String, fallback: MessageWindowStore): MessageWindowStore =
+        if (targetSessionId == sessionId) fallback else messageWindows.open(targetSessionId)
+
+    /**
+     * Bounded readiness + native verification. A 404/401/403 is a permanent
+     * incompatibility (no native contract / auth) and fails immediately; a
+     * 409 or transport error is retried until the deadline.
+     */
+    private suspend fun verifyPiDeliveryTarget(targetId: String): Boolean {
+        if (piAdmission.loadUnresolved(hubKey, targetId) != null) return false
+        val observationAtStart = piObservation()
+        val gateway = SessionPiConfigurationGateway(targetId, api, sessionStore)
+        val effective = withTimeoutOrNull(PI_DELIVERY_READY_TIMEOUT_MS) {
+            while (true) {
+                val detail = try {
+                    sessionStore.loadSessionDetail(targetId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: ApiError) {
+                    if (error.status == 404 || error.status == 403) return@withTimeoutOrNull null
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+                if (detail?.active == true) {
+                    try {
+                        val state = gateway.readEffective()
+                        if (state.model != null) return@withTimeoutOrNull state
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: ApiError) {
+                        if (error.status == 404 || error.status == 401 || error.status == 403) {
+                            return@withTimeoutOrNull null
+                        }
+                    } catch (_: Exception) {
+                        // Runtime still coming up; retry until the deadline.
+                    }
+                }
+                delay(PI_DELIVERY_POLL_MS)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
+        } ?: return false
+
+        if (targetId == sessionId) {
+            synchronized(piObservationLock) {
+                if (!canPublishPiRead(observationAtStart, effective)) {
+                    invalidatePiVerification()
+                    return false
+                }
+                markPiConfigurationVerified(effective)
+                mutablePiConfiguration.update {
+                    it.copy(
+                        actual = effective,
+                        outcomeUnknown = false,
+                        requiresReconciliation = false,
+                        stale = false,
+                    )
+                }
+            }
+        } else {
+            piAdmission.markVerified(hubKey, targetId)
+        }
+        return true
+    }
+
+    /** Existing non-Pi resume/migration path, unchanged. */
+    private suspend fun resumeAndRetryLegacy(
+        store: MessageWindowStore,
+        request: SendMessageRequest,
+        localId: String,
+    ) {
+        val targetSessionId = try {
+            api.resumeSession(sessionId, currentDetail()?.permissionMode).sessionId
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            store.updateStatus(localId, MessageStatus.Failed)
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+            return
+        }
+
+        val optimisticRow = store.state.value.messages.firstOrNull { it.localId == localId }
+        var targetStore = store
+        if (targetSessionId != sessionId) {
+            messageWindows.seed(sessionId, targetSessionId)
+            targetStore = messageWindows.open(targetSessionId)
+            if (optimisticRow != null) {
+                targetStore.appendOptimistic(optimisticRow)
+                store.removeMessage(localId)
+            }
+            drafts?.let { runCatching { it.move(sessionId, targetSessionId) } }
+        }
+
+        sessionStore.updateDetailLocal(sessionId) { it.copy(active = true) }
+        sessionStore.scheduleRefresh()
+
+        try {
+            api.sendMessage(targetSessionId, request)
+            targetStore.updateStatus(localId, successStatus())
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            targetStore.updateStatus(localId, MessageStatus.Failed)
+        }
+        if (targetSessionId != sessionId) {
+            _events.tryEmit(ChatEvent.SessionSuperseded(targetSessionId))
+        }
+    }
+
+    /** `POST /abort` — confirm-free stop of the active turn. */
+    fun abortSession() {
+        scope.launch {
+            try {
+                api.abortSession(sessionId)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.AbortFailed(error.message)))
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- session ops --
+
+    /** `PATCH /sessions/:id` rename — optimistic name in the store, rolled forward on failure. */
+    fun renameSession(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        scope.launch {
+            try {
+                sessionStore.renameSession(sessionId, trimmed)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.RenameFailed(error.message)))
+            }
+        }
+    }
+
+    /** Explicit hub-owned `metadata.translateInput` wins; absent ⇒ the hub default (web parity). */
+    private fun effectiveTranslateInput(explicit: Boolean?, hubDefault: Boolean): Boolean = explicit ?: hubDefault
+
+    /** Best-effort feature discovery; a failure (or an older hub) leaves the toggle hidden. */
+    private suspend fun loadFeatures() {
+        try {
+            val available = api.getFeatures().inputTranslationAvailable
+            mutableInputTranslationAvailable.value = available
+            // Sessions without an explicit choice follow the hub default.
+            if (available) translateInputByDefault.value = api.getHubSettings().translateInputByDefault
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // Hidden unless the session already has translation on.
+        }
+    }
+
+    /**
+     * Flips hub-owned `metadata.translateInput` (`PATCH /sessions/:id`). On
+     * success the cached detail is updated locally, then refetched (web
+     * invalidates the session query); the session-updated SSE carries the
+     * same truth. Failures (e.g. 400 without a provider) surface as
+     * [ChatNotice.TranslateInputFailed].
+     */
+    fun toggleTranslateInput() {
+        if (!translateTogglePending.compareAndSet(false, true)) return
+        val enabled = !effectiveTranslateInput(currentDetail()?.metadata?.translateInput, translateInputByDefault.value)
+        scope.launch {
+            try {
+                api.setSessionTranslateInput(sessionId, enabled)
+                sessionStore.updateDetailLocal(sessionId) { detail ->
+                    detail.metadata?.let { detail.copy(metadata = it.copy(translateInput = enabled)) } ?: detail
+                }
+                try {
+                    sessionStore.loadSessionDetail(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // The local update stands until SSE/next load brings server truth.
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.TranslateInputFailed(error.message)))
+            } finally {
+                translateTogglePending.set(false)
+            }
+        }
+    }
+
+    /** `DELETE /sessions/:id` — [ChatEvent.SessionDeleted] on success; 409 while active. */
+    fun deleteSession() {
+        if (!sessionOpPending.compareAndSet(expect = false, update = true)) return
+        scope.launch {
+            try {
+                sessionStore.deleteSession(sessionId)
+                _events.tryEmit(ChatEvent.SessionDeleted)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                val notice = if (error is ApiError && error.status == 409) {
+                    ChatNotice.DeleteConflictActive
+                } else {
+                    ChatNotice.DeleteFailed(error.message)
+                }
+                _events.tryEmit(ChatEvent.Notice(notice))
+            } finally {
+                sessionOpPending.value = false
+            }
+        }
+    }
+
+    /**
+     * `POST /reopen` for an inactive session. A superseding id gets the same
+     * treatment as the send-resume path: window seed + draft move +
+     * [ChatEvent.SessionSuperseded]. 422 (metadata incomplete) surfaces via
+     * [formatReopenError].
+     */
+    fun reopenSession() {
+        if (!sessionOpPending.compareAndSet(expect = false, update = true)) return
+        scope.launch {
+            try {
+                val response = sessionStore.reopenSession(sessionId)
+                if (response.sessionId != sessionId) {
+                    messageWindows.seed(sessionId, response.sessionId)
+                    drafts?.let { runCatching { it.move(sessionId, response.sessionId) } }
+                    _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.ReopenFailed(formatReopenError(error))))
+            } finally {
+                sessionOpPending.value = false
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- queued bar --
+
+    /**
+     * Cancel one queued message: optimistic removal, `DELETE`; an `invoked`
+     * answer means the agent already consumed it — ingest the authoritative
+     * row as sent (web `useCancelQueuedMessage`). Errors restore the row.
+     */
+    fun cancelQueuedMessage(messageId: String) {
+        scope.launch { cancelQueuedInternal(messageId) }
+    }
+
+    /** @return the cancel verdict: `"cancelled"`, `"invoked"`, or null on guard/error. */
+    private suspend fun cancelQueuedInternal(messageId: String): String? {
+        val store = awaitWindowStore()
+        val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return null
+        if (!canActOnQueuedRow(row)) return null
+        if (!queuedOpPending.compareAndSet(expect = false, update = true)) return null
+        val localId = row.localId ?: row.id
+        store.removeMessage(localId)
+        return try {
+            val response = api.cancelMessage(sessionId, messageId)
+            val invokedMessage = response.message
+            if (response.status == "invoked" && invokedMessage != null) {
+                store.appendOptimistic(invokedMessage.asWindowMessage(MessageStatus.Sent))
+            } else if (response.status == "busy") {
+                store.appendOptimistic(row.copy(status = MessageStatus.Indeterminate))
+                runCatching { store.reconcileQueuedState() }
+            }
+            response.status
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            store.appendOptimistic(row)
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed(error.message)))
+            null
+        } finally {
+            queuedOpPending.value = false
+        }
+    }
+
+    fun retryIndeterminateMessage(messageId: String) {
+        if (!canStartPiDelivery()) {
+            _events.tryEmit(ChatEvent.Notice(piBlockedNotice()))
+            return
+        }
+        if (!queuedOpPending.compareAndSet(expect = false, update = true)) return
+        val deliveryJob = scope.launch {
+            val needsPi = requiresPiVerification()
+            val permit = if (needsPi) piAdmission.tryAcquireChatDelivery(hubKey, sessionId) else null
+            if (needsPi && permit == null) {
+                queuedOpPending.value = false
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.PiConfigurationPending))
+                return@launch
+            }
+            try {
+                if (needsPi && !verifyPiDeliveryTarget(sessionId)) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PiVerificationFailed))
+                    return@launch
+                }
+                val response = api.retryIndeterminateMessage(sessionId, messageId)
+                val message = response.message
+                if (response.status == "invoked" && message != null) {
+                    val localId = message.localId
+                    val invokedAt = message.invokedAtOrNull
+                    if (localId != null && invokedAt != null) {
+                        awaitWindowStore().markConsumed(listOf(localId), invokedAt)
+                    }
+                }
+                if (response.status == "retried" || response.status == "already-queued") {
+                    response.localId?.let { awaitWindowStore().markRequeued(listOf(it)) }
+                } else if (response.status == "not-found") {
+                    awaitWindowStore().removeMessage(messageId)
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Message is no longer available")))
+                } else if (response.status == "retry-unavailable") {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Delivery is still being resolved")))
+                }
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed(error.message)))
+            } finally {
+                permit?.release()
+                queuedOpPending.value = false
+            }
+        }
+        deliveryJob.invokeOnCompletion { queuedOpPending.value = false }
+    }
+
+    /**
+     * Edit = cancel + prefill composer (kept when the operator typed
+     * meanwhile). B-M16b: a future `scheduledAt` re-arms the pending schedule
+     * as an absolute pick so a re-send keeps (or adjusts) the fire time;
+     * past/null clears it so the re-send goes out immediately (web
+     * `computeEditPendingSchedule`). The restore is guarded by the schedule
+     * revision, like the web's `pendingScheduleRevisionAtEdit` check in
+     * `onEdit`: every schedule interaction bumps the revision, so a pick —
+     * or a pick and an explicit clear of it — re-made while the cancel
+     * round-trip is in flight wins over the restore even when the slot's
+     * value lands back where it started (value equality cannot see that).
+     * The restore is also skipped (with a notice) when the attachment tray
+     * is non-empty — a schedule cannot carry attachments on the wire and
+     * the clock button is disabled while the tray is non-empty, so
+     * re-arming would arm a state the operator can neither see nor clear,
+     * and the send would crash on the scheduledAt+attachments invariant.
+     */
+    fun editQueuedMessage(messageId: String) {
+        // Snapshot on the calling thread: a single atomic read — any
+        // schedule interaction after the tap (pick, clear, expiry) bumps the
+        // revision and must win over the restore below.
+        val revisionAtEdit = pendingScheduleRevision.get()
+        scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
+            val preview = queuedPreview(row)
+            val editText = preview.text.ifEmpty { preview.attachmentNames.joinToString(", ") }
+            val restoredSchedule = ScheduleSend.computeEditPendingSchedule(row.wire.scheduledAt, now())
+            val composerAtEdit = composerDraft.value.text
+            when (cancelQueuedInternal(messageId)) {
+                "cancelled" -> {
+                    if (composerDraft.value.text == composerAtEdit) {
+                        setComposerText(editText)
+                    } else {
+                        _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedEditKeptDraft))
+                    }
+                    // Check + restore as one critical section, serialized
+                    // against picker picks and expiry timers by the same
+                    // mutex the transitions hold.
+                    scheduleMutex.withLock {
+                        if (pendingScheduleRevision.get() != revisionAtEdit) return@withLock
+                        if (restoredSchedule != null && attachments.items.value.isNotEmpty()) {
+                            _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedEditScheduleDropped))
+                        } else {
+                            applyPendingScheduleLocked(restoredSchedule)
+                        }
+                    }
+                }
+                "invoked" -> _events.tryEmit(ChatEvent.Notice(ChatNotice.QueuedAlreadyDelivered))
+                else -> Unit
+            }
+        }
+    }
+
+    /**
+     * Steer one queued message into the active turn. Non-optimistic: the
+     * `messages-consumed` event settles the row (web `useSteerQueuedMessage`);
+     * an `invoked` answer reconciles a missed consume.
+     */
+    fun steerQueuedMessage(messageId: String) {
+        if (!canStartPiDelivery()) {
+            _events.tryEmit(ChatEvent.Notice(piBlockedNotice()))
+            return
+        }
+        val deliveryJob = scope.launch {
+            val store = awaitWindowStore()
+            val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
+            if (!canActOnQueuedRow(row) || row.wire.scheduledAt != null) return@launch
+            if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
+            val needsPi = requiresPiVerification()
+            val permit = if (needsPi) piAdmission.tryAcquireChatDelivery(hubKey, sessionId) else null
+            if (needsPi && permit == null) {
+                queuedOpPending.value = false
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.PiConfigurationPending))
+                return@launch
+            }
+            try {
+                if (needsPi && !verifyPiDeliveryTarget(sessionId)) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PiVerificationFailed))
+                    return@launch
+                }
+                val response = api.steerMessage(sessionId, messageId)
+                when (response.status) {
+                    "failed" -> _events.tryEmit(
+                        ChatEvent.Notice(ChatNotice.SteerFailed(response.error)),
+                    )
+                    "invoked" -> {
+                        val message = response.message
+                        val invokedLocalId = message?.localId
+                        val invokedAt = message?.invokedAtOrNull
+                        if (invokedLocalId != null && invokedAt != null) {
+                            store.markConsumed(listOf(invokedLocalId), invokedAt)
+                        }
+                    }
+                    else -> Unit // "steered": messages-consumed removes the row.
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.SteerFailed(error.message)))
+            } finally {
+                permit?.release()
+                queuedOpPending.value = false
+            }
+        }
+    }
+
+    /** Explain a blocked retry/steer without replaying its action. */
+    private fun piBlockedNotice(): ChatNotice =
+        if (mutablePiConfiguration.value.outcomeUnknown) ChatNotice.PiVerificationFailed
+        else ChatNotice.PiConfigurationPending
+
+    private fun canActOnQueuedRow(row: WindowMessage): Boolean {
+        val hasServerEcho = row.localId == null || row.id != row.localId
+        return hasServerEcho && !queuedOpPending.value
+    }
+
+    private class QueuedPreview(val text: String, val attachmentNames: List<String>)
+
+    private fun queuedPreview(row: WindowMessage): QueuedPreview {
+        val normalized = normalizeDecryptedMessage(row.wire) as? NormalizedMessage.User
+            ?: return QueuedPreview("", emptyList())
+        return QueuedPreview(
+            text = normalized.text.trim(),
+            attachmentNames = normalized.attachments?.map { it.filename } ?: emptyList(),
+        )
+    }
+
+    private fun buildQueuedRows(
+        window: MessageWindowState,
+        opPending: Boolean,
+        thinking: Boolean,
+    ): List<QueuedRowUi> {
+        val queued = window.messages.filter { it.isQueuedForInvocation }
+        // Web `sortQueuedMessages`: immediate first (submission order), then
+        // scheduled by fire time.
+        val sorted = queued.sortedWith(
+            compareBy<WindowMessage> { it.wire.scheduledAt != null }
+                .thenBy { it.wire.scheduledAt ?: it.createdAt },
+        )
+        return sorted.map { row ->
+            val preview = queuedPreview(row)
+            val hasServerEcho = row.localId == null || row.id != row.localId
+            val canAct = hasServerEcho && !opPending
+            QueuedRowUi(
+                id = row.id,
+                localId = row.localId,
+                text = preview.text,
+                attachmentNames = preview.attachmentNames,
+                scheduledAt = row.wire.scheduledAt,
+                canAct = canAct,
+                canSteer = canAct && thinking && row.wire.scheduledAt == null
+                    && row.status != MessageStatus.Indeterminate,
+                indeterminate = row.status == MessageStatus.Indeterminate,
+            )
+        }
+    }
+
+    // ---------------------------------------------------------- permissions --
+
+    /**
+     * Apply one permission decision. Wire bodies match the web
+     * `PermissionFooter`/`AskUserQuestionFooter`/`RequestUserInputFooter`
+     * exactly; 404/409 from the hub mean the request already settled
+     * elsewhere — surfaced as a benign [PermissionRowOverride.AlreadyHandled].
+     */
+    fun resolvePermission(requestId: String, action: PermissionAction) {
+        if (permissionOverrides.value.containsKey(requestId)) return
+        permissionOverrides.update { it + (requestId to PermissionRowOverride.Resolving) }
+        scope.launch {
+            try {
+                when (action) {
+                    PermissionAction.Deny -> api.denyPermission(sessionId, requestId)
+                    PermissionAction.Abort -> api.denyPermission(sessionId, requestId, decision = "abort")
+                    else -> api.approvePermission(sessionId, requestId, approveBody(requestId, action))
+                }
+                // Success: stay `Resolving`; the agentState patch clears the
+                // pending request and the pipeline prunes the override.
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                if (error is ApiError && (error.status == 404 || error.status == 409)) {
+                    permissionOverrides.update { it + (requestId to PermissionRowOverride.AlreadyHandled) }
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PermissionAlreadyHandled))
+                } else {
+                    permissionOverrides.update { it - requestId }
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PermissionRequestFailed(error.message)))
+                }
+            }
+        }
+    }
+
+    private fun approveBody(requestId: String, action: PermissionAction): ApprovePermissionRequest {
+        val flavor = currentFlavor()
+        val request = currentDetail()?.agentState?.requests?.get(requestId)
+        val toolName = request?.tool
+        val codexUx = isCodexPermissionUx(flavor, toolName)
+        return when (action) {
+            PermissionAction.Allow ->
+                if (codexUx) ApprovePermissionRequest(decision = "approved")
+                else ApprovePermissionRequest()
+
+            PermissionAction.AllowForSession ->
+                if (flavor == "claude") {
+                    val command = if (toolName == "Bash") {
+                        getInputStringAny(request?.arguments, listOf("command", "cmd"))
+                    } else {
+                        null
+                    }
+                    val toolIdentifier = if (toolName == "Bash" && command != null) {
+                        "Bash($command)"
+                    } else {
+                        toolName ?: ""
+                    }
+                    ApprovePermissionRequest(allowTools = listOf(toolIdentifier))
+                } else {
+                    ApprovePermissionRequest(decision = "approved_for_session")
+                }
+
+            PermissionAction.AllowAllEdits -> ApprovePermissionRequest(mode = "acceptEdits")
+
+            is PermissionAction.FlatAnswers -> ApprovePermissionRequest(
+                answers = buildJsonObject {
+                    action.answers.forEach { (key, values) ->
+                        put(key, JsonArray(values.map(::JsonPrimitive)))
+                    }
+                },
+            )
+
+            is PermissionAction.NestedAnswers -> ApprovePermissionRequest(
+                answers = buildJsonObject {
+                    action.answers.forEach { (key, values) ->
+                        put(
+                            key,
+                            buildJsonObject {
+                                put("answers", buildJsonArray { values.forEach { add(JsonPrimitive(it)) } })
+                            },
+                        )
+                    }
+                },
+            )
+
+            PermissionAction.Deny, PermissionAction.Abort ->
+                error("deny actions do not build approve bodies")
+        }
+    }
+
+    // ---------------------------------------------------- Codex plan actions --
+
+    private fun buildCodexPlanActions(
+        detail: Session?, operations: CodexPlanOperations, busy: Boolean,
+    ): CodexPlanActions = CodexPlanActions(
+        proposalId = detail?.agentState?.codexPlanProposalId?.takeIf {
+            detail.active && detail.metadata?.flavor == "codex"
+                && detail.metadata?.capabilities?.concurrentClients == true
+                && it !in operations.implementedPlanIds
+                && it !in operations.continuedPlanIds
+        },
+        pendingPlanId = operations.pendingPlanId,
+        disabled = busy || detail?.thinking == true,
+        errors = operations.errors,
+    )
+
+    // Re-read live inputs for callbacks; a combined StateFlow can lag a UI tap.
+    private fun currentCodexPlanActions() = buildCodexPlanActions(
+        sessionStore.currentDetail(sessionId), codexPlanOperations.value,
+        sendInFlight.value || configOpPending.value,
+    )
+
+    fun implementCodexPlan(planId: String) {
+        val previous = codexPlanOperations.value
+        if (!currentCodexPlanActions().forPlan(planId).canAct) return
+        if (!codexPlanOperations.compareAndSet(previous, previous.copy(
+                pendingPlanId = planId, errors = previous.errors - planId,
+            ))) return
+        scope.launch {
+            try {
+                try {
+                    api.implementCodexPlan(sessionId, planId)
+                    // Acceptance wins over a failed or temporarily stale refresh.
+                    codexPlanOperations.update { it.copy(implementedPlanIds = it.implementedPlanIds + planId) }
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    // R03: classify by status/code only. The upstream body may
+                    // contain private diagnostics; it is never retained.
+                    codexPlanOperations.update {
+                        it.copy(errors = it.errors + (planId to CodexPlanFailure.from(error)))
+                    }
+                }
+                // Another client may have consumed/withdrawn the proposal, even
+                // after a failure. Refresh without resubmitting an uncertain POST.
+                try {
+                    sessionStore.loadSessionDetail(sessionId)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // Keep the last state; SSE/reconnection will refresh later.
+                }
+            } finally {
+                codexPlanOperations.update { it.copy(pendingPlanId = null) }
+            }
+        }
+    }
+
+    /** Restore the composer focus after a modal is dismissed. */
+    fun requestComposerFocus() {
+        composerFocusRequest.update { it + 1 }
+    }
+
+    fun continueCodexPlan(planId: String) {
+        if (!currentCodexPlanActions().forPlan(planId).canAct) return
+        codexPlanOperations.update {
+            it.copy(continuedPlanIds = it.continuedPlanIds + planId, errors = it.errors - planId)
+        }
+        composerFocusRequest.update { it + 1 }
+    }
+
+    // ---------------------------------------------------------------- config --
+
+    fun openPiConfiguration() {
+        val detail = currentDetail() ?: return
+        if (detail.metadata?.flavor != "pi") return
+        val model = detail.metadata?.piSelectedModel ?: return
+        if (detail.model != null && detail.model != model.modelId) return
+        val actual = confirmedPiConfiguration.get()?.takeIf { detail.active }?.copy(thinking = detail.thinking)
+            ?: PiConfigurationActual(model, detail.effort, detail.active, detail.thinking)
+        val selected = actual.model ?: return
+        mutablePiConfiguration.update { current ->
+            if (current.pending || current.outcomeUnknown) current else {
+                val capability = capabilityFor(current.catalog, selected)
+                current.copy(
+                    actual = actual,
+                    // Before the catalog resolves, keep the native effort so
+                    // the draft does not silently lose it; the catalog load
+                    // normalizes residual effort once capability is known.
+                    draft = PiConfigurationDraft(
+                        actual,
+                        selected,
+                        if (capability == null) actual.effort else capability.normalizeEffort(actual.effort),
+                    ),
+                    stale = false,
+                    result = null,
+                )
+            }
+        }
+        loadPiCatalog()
+        if (!piGate.state.value.verified) reconcilePiConfiguration()
+    }
+
+    /**
+     * Single-flight catalog ownership. A newer request supersedes an older
+     * one; only the newest generation may publish success or error, so a
+     * stale failure can never overwrite a newer successful list.
+     */
+    fun loadPiCatalog(force: Boolean = false) {
+        if (currentFlavor() != "pi") return
+        if (mutablePiConfiguration.value.catalogLoading && !force) return
+        val generation = ++piCatalogGeneration
+        mutablePiConfiguration.update { it.copy(catalogLoading = true, catalogFailure = null) }
+        scope.launch {
+            try {
+                val models = piGateway.readCatalog()
+                if (generation != piCatalogGeneration) return@launch
+                mutablePiConfiguration.update { state ->
+                    val draft = state.draft
+                    val normalized = draft?.let {
+                        val capability = capabilityFor(models, it.model)
+                        it.copy(effort = capability?.normalizeEffort(it.effort))
+                    }
+                    state.copy(catalog = models, catalogLoading = false, draft = normalized)
+                }
+            } catch (cancelled: CancellationException) {
+                if (generation == piCatalogGeneration) {
+                    mutablePiConfiguration.update { it.copy(catalogLoading = false) }
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                if (generation != piCatalogGeneration) return@launch
+                val failure = when (classifyPiConfigurationFailure(error)) {
+                    PiConfigurationFailure.Authentication,
+                    PiConfigurationFailure.Connection,
+                    -> classifyPiConfigurationFailure(error)
+                    else -> PiConfigurationFailure.CatalogUnavailable
+                }
+                mutablePiConfiguration.update { it.copy(catalogLoading = false, catalogFailure = failure) }
+            }
+        }
+    }
+
+    fun selectPiDraftModel(model: app.hapi.protocol.wire.PiSelectedModel) {
+        mutablePiConfiguration.update { state ->
+            val draft = state.draft ?: return@update state
+            if (state.pending) return@update state
+            val capability = capabilityFor(state.catalog, model) ?: return@update state
+            state.copy(draft = draft.copy(model = model, effort = capability.normalizeEffort(draft.effort)))
+        }
+    }
+
+    fun selectPiDraftEffort(effort: String) {
+        mutablePiConfiguration.update { state ->
+            val draft = state.draft ?: return@update state
+            if (effort !in state.supportedEfforts || state.pending) state else state.copy(draft = draft.copy(effort = effort))
+        }
+    }
+
+    fun discardPiConfiguration() {
+        mutablePiConfiguration.update { if (it.pending) it else it.copy(draft = null, stale = false, result = null) }
+    }
+
+    fun applyPiConfiguration() {
+        val state = mutablePiConfiguration.value
+        val draft = state.draft ?: return
+        val detail = currentDetail() ?: return
+        val noChange = state.draftIsEffective
+        if (state.stale || (state.catalogLoading || state.catalogFailure != null) && !noChange ||
+            detail.metadata?.flavor != "pi" || !detail.active || detail.thinking) return
+        if (!piConfigurationQueueAllowed()) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.PiQueueConflict))
+            return
+        }
+        if (!beginPiConfig()) return
+        mutablePiConfiguration.update { it.copy(pending = true, result = null) }
+        val observationAtApply = piObservation()
+        val job = scope.launch {
+            val result = PiConfigurationTransaction(
+                piGateway,
+                piJournal,
+                mutationGate = { piConfigurationQueueAllowed() },
+            ).apply(draft.baseline, draft.model, draft.effort)
+            settlePiTransaction(result, observationAtApply)
+        }
+        job.invokeOnCompletion { cause ->
+            mutablePiConfiguration.update { current ->
+                if (cause != null) current.copy(pending = false, outcomeUnknown = true, stale = true,
+                    result = PiConfigurationResult.Unknown(
+                        PiConfigurationFailure.Interrupted.safeReason(),
+                        failure = PiConfigurationFailure.Interrupted,
+                    ))
+                else current.copy(pending = false)
+            }
+            // The gate is the shared authority: the UI flag can still carry
+            // the in-flight journal state emitted before this transaction
+            // confirmed the native pair.
+            endPiConfig(piGate.state.value.unknown || cause != null)
+        }
+    }
+
+    /**
+     * CFG-02: an ordinary inactive conversation's explicit recovery action.
+     * One authorized resume (the same API the send path uses), a bounded wait
+     * for native readiness, then the existing transaction against the
+     * verified runtime. No wrapper is launched by merely opening the sheet;
+     * only this explicit action — or a Send — resumes.
+     *
+     * Fail-closed states are untouched: an unresolved mutation
+     * (outcomeUnknown) never takes this path, and the transaction still
+     * verifies the native pair before mutating.
+     */
+    fun resumeAndApplyPiConfiguration() {
+        val state = mutablePiConfiguration.value
+        val draft = state.draft ?: return
+        val detail = currentDetail() ?: return
+        if (currentFlavor() != "pi" || detail.active || detail.thinking) return
+        if (state.pending || state.outcomeUnknown || state.stale) return
+        if (!piResumeApplyQueueAllowed()) {
+            _events.tryEmit(ChatEvent.Notice(ChatNotice.PiQueueConflict))
+            return
+        }
+        // reconcile semantics: an inactive session is never "verified", and
+        // this action's bounded readiness + native verification re-establish
+        // verification on success. beginConfiguration with reconcile=true
+        // allows exactly that entry.
+        if (!beginPiConfig(reconcile = true)) return
+        mutablePiConfiguration.update { it.copy(pending = true, result = null) }
+        val job = scope.launch {
+            try {
+                val targetId = try {
+                    api.resumeSession(sessionId, detail.permissionMode).sessionId
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+                    return@launch
+                }
+                if (targetId.isBlank()) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ResumeFailed))
+                    return@launch
+                }
+                if (targetId != sessionId) {
+                    // A superseding resume renavigates the UI to the new
+                    // conversation; configuration continues there.
+                    _events.tryEmit(ChatEvent.SessionSuperseded(targetId))
+                    return@launch
+                }
+                // Same id is not proof the runtime survived: mirror the send
+                // path's post-resume steps so the bounded readiness loop can
+                // observe the fresh runtime, then let its native verification
+                // (not the cache) re-establish the truth.
+                piAdmission.invalidate(hubKey, sessionId)
+                sessionStore.updateDetailLocal(sessionId) { it.copy(active = true) }
+                sessionStore.scheduleRefresh()
+                if (!verifyPiDeliveryTarget(targetId)) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PiVerificationFailed))
+                    return@launch
+                }
+                val baseline = mutablePiConfiguration.value.actual
+                    ?: piGateway.readActual().takeIf { it.model != null }
+                if (baseline?.model == null) {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.PiVerificationFailed))
+                    return@launch
+                }
+                val observationAtApply = piObservation()
+                settlePiTransaction(
+                    PiConfigurationTransaction(
+                        piGateway,
+                        piJournal,
+                        mutationGate = { piConfigurationQueueAllowed() },
+                    ).apply(baseline, draft.model, draft.effort),
+                    observationAtApply,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val failure = classifyPiConfigurationFailure(error)
+                piGate.markUnknown()
+                mutablePiConfiguration.update {
+                    it.copy(
+                        outcomeUnknown = true,
+                        result = PiConfigurationResult.Unknown(failure.safeReason(), failure = failure),
+                    )
+                }
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            mutablePiConfiguration.update { current ->
+                if (cause != null) current.copy(pending = false, outcomeUnknown = true, stale = true,
+                    result = PiConfigurationResult.Unknown(
+                        PiConfigurationFailure.Interrupted.safeReason(),
+                        failure = PiConfigurationFailure.Interrupted,
+                    ))
+                else current.copy(pending = false)
+            }
+            endPiConfig(cause != null || piGate.state.value.unknown)
+        }
+    }
+
+    // Call under piObservationLock so publication and projection updates
+    // cannot cross between the generation check and the confirmed state.
+    private fun canPublishPiRead(start: PiObservation, effective: PiConfigurationActual): Boolean {
+        val latest = observedPiConfiguration
+        return latest.runtimeGeneration == start.runtimeGeneration &&
+            (latest.generation == start.generation || samePiPair(latest.actual, effective))
+    }
+
+    private fun stalePiTransaction(): PiConfigurationResult.Unknown =
+        PiConfigurationResult.Unknown(
+            PiConfigurationFailure.StaleConfiguration.safeReason(),
+            observed = observedPiConfiguration.actual,
+            failure = PiConfigurationFailure.StaleConfiguration,
+        )
+
+    private suspend fun settlePiTransaction(result: PiConfigurationResult, start: PiObservation) {
+        val effective = when (result) {
+            is PiConfigurationResult.Applied -> result.actual
+            is PiConfigurationResult.Partial -> result.actual
+            else -> {
+                publishPiTransaction(result)
+                return
+            }
+        }
+        val readAt = synchronized(piObservationLock) {
+            if (canPublishPiRead(start, effective)) {
+                publishPiTransaction(result)
+                return
+            }
+            val latest = observedPiConfiguration
+            if (latest.runtimeGeneration != start.runtimeGeneration) {
+                publishPiTransaction(stalePiTransaction())
+                return
+            }
+            latest
+        }
+
+        // The acknowledged transaction already settled its journal. A Hub
+        // projection can still be between the model and effort POSTs, so
+        // resolve this disagreement with one native read and no new writes.
+        val confirmed = try {
+            piGateway.readEffective()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val failure = classifyPiConfigurationFailure(error)
+            publishPiTransaction(PiConfigurationResult.Unknown(failure.safeReason(), failure = failure))
+            return
+        }
+        synchronized(piObservationLock) {
+            if (!samePiPair(confirmed, effective) || !canPublishPiRead(readAt, confirmed)) {
+                publishPiTransaction(stalePiTransaction())
+            } else {
+                val settled = when (result) {
+                    is PiConfigurationResult.Applied -> result.copy(actual = confirmed)
+                    is PiConfigurationResult.Partial -> result.copy(actual = confirmed)
+                    else -> result
+                }
+                publishPiTransaction(settled)
+            }
+        }
+    }
+
+    /** Shared result publication for apply and resume-and-apply. */
+    private fun publishPiTransaction(result: PiConfigurationResult) {
+        when (result) {
+            is PiConfigurationResult.Applied -> {
+                markPiConfigurationVerified(result.actual)
+                mutablePiConfiguration.update { current ->
+                    current.copy(
+                        actual = result.actual,
+                        draft = null,
+                        stale = false,
+                        outcomeUnknown = false,
+                        requiresReconciliation = false,
+                        result = result,
+                    )
+                }
+            }
+            is PiConfigurationResult.Partial -> {
+                markPiConfigurationVerified(result.actual)
+                mutablePiConfiguration.update { current ->
+                    current.copy(
+                        actual = result.actual,
+                        stale = true,
+                        outcomeUnknown = false,
+                        requiresReconciliation = false,
+                        result = result,
+                    )
+                }
+            }
+            is PiConfigurationResult.Rejected ->
+                mutablePiConfiguration.update { current -> current.copy(result = result) }
+            is PiConfigurationResult.Unknown -> {
+                invalidatePiVerification()
+                piGate.markUnknown()
+                mutablePiConfiguration.update { current ->
+                    current.copy(outcomeUnknown = true, stale = true, result = result)
+                }
+            }
+        }
+    }
+
+    /** Explicit recovery only; does not repeat an uncertain mutation. */
+    fun reconcilePiConfiguration() {
+        if (currentFlavor() != "pi" || !beginPiConfig(reconcile = true)) return
+        mutablePiConfiguration.update { it.copy(pending = true) }
+        val observationAtVerify = piObservation()
+        val job = scope.launch {
+            try {
+                val unresolved = loadUnresolvedMutation()
+                val hubActual = piGateway.readActual()
+                if (unresolved != null) {
+                    // `active=false` is not proof of termination: the Hub also
+                    // expires a session after a keepalive gap while the Runner
+                    // process may still be alive. A readable snapshot (active
+                    // or not) cannot prove the earlier mutation settled. Retain
+                    // the uncertainty; only an explicit stopped-runtime
+                    // confirmation clears the journal.
+                    confirmedPiConfiguration.set(null)
+                    mutablePiConfiguration.update {
+                        it.copy(
+                            actual = hubActual,
+                            pending = false,
+                            outcomeUnknown = true,
+                            stale = true,
+                            result = PiConfigurationResult.Unknown(
+                                PiConfigurationFailure.UnknownOutcome.safeReason(),
+                                observed = hubActual,
+                                stage = unresolved.stage,
+                                dispatched = true,
+                                failure = PiConfigurationFailure.UnknownOutcome,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                // No durable unresolved intent: a read-only verification may
+                // clear a cancellation-only unknown state. Runtime/capability
+                // and catalog availability are separate: native configuration
+                // is authoritative for delivery, while the catalog only
+                // supplies selectable models and capability metadata.
+                val actual = if (hubActual.active) piGateway.readEffective() else hubActual
+                check(actual.model != null) { "Pi has not reported a model" }
+                synchronized(piObservationLock) {
+                    if (hubActual.active && !canPublishPiRead(observationAtVerify, actual)) {
+                        invalidatePiVerification()
+                        piGate.markUnknown()
+                        mutablePiConfiguration.update { state ->
+                            state.copy(
+                                pending = false,
+                                outcomeUnknown = true,
+                                stale = true,
+                                result = PiConfigurationResult.Unknown(
+                                    PiConfigurationFailure.StaleConfiguration.safeReason(),
+                                    observed = state.actual,
+                                    failure = PiConfigurationFailure.StaleConfiguration,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                    if (hubActual.active) {
+                        markPiConfigurationVerified(actual)
+                    } else {
+                        // Hub projection is display-only for an inactive runtime.
+                        confirmedPiConfiguration.set(null)
+                        piAdmission.invalidate(hubKey, sessionId)
+                    }
+                    mutablePiConfiguration.update { state ->
+                        val capability = capabilityFor(state.catalog, actual.model)
+                        state.copy(
+                            actual = actual,
+                            draft = state.draft?.let { it.copy(effort = capability?.normalizeEffort(it.effort)) },
+                            pending = false,
+                            outcomeUnknown = false,
+                            stale = state.draft?.baseline?.let {
+                                it.model != actual.model || it.effort != actual.effort
+                            } ?: false,
+                            result = null,
+                        )
+                    }
+                }
+                // Catalog failure is a separate, recoverable browse state and
+                // cannot invalidate an already verified native runtime.
+                loadPiCatalog(force = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val failure = classifyPiConfigurationFailure(error)
+                piGate.markUnknown()
+                mutablePiConfiguration.update { it.copy(
+                    outcomeUnknown = true,
+                    pending = false,
+                    result = PiConfigurationResult.Unknown(failure.safeReason(), failure = failure),
+                ) }
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause != null) mutablePiConfiguration.update { it.copy(pending = false, outcomeUnknown = true) }
+            endPiConfig(piGate.state.value.unknown || cause != null)
+        }
+    }
+
+    /**
+     * Web's terminal-control flag (SessionChat.tsx:996):
+     * `controlledByUser && !concurrentClients` — shared-clients sessions
+     * report the flag but keep remote config switching.
+     */
+    private fun terminalControlled(detail: Session?): Boolean =
+        detail?.agentState?.controlledByUser == true && detail?.metadata?.capabilities?.concurrentClients != true
+
+    /**
+     * `POST /permission-mode` with an optimistic detail flip; server truth on
+     * error. Inactive sessions stay switchable (web parity — the send path
+     * auto-resumes); only copilot sessions under local terminal control lose
+     * the switcher (web withholds the callback, SessionChat.tsx:2159-2163).
+     */
+    fun setPermissionMode(mode: PermissionMode) {
+        if (currentFlavor() == "copilot" && terminalControlled(currentDetail())) return
+        runConfigChange(
+            optimistic = { it.copy(permissionMode = mode.wireId) },
+            call = { api.setPermissionMode(sessionId, mode.wireId) },
+        )
+    }
+
+    /** `POST /model` — null clears back to the agent default. */
+    fun setModel(model: String?) {
+        if (currentFlavor() == "pi") return // Pi requires the provider-qualified transaction.
+        runConfigChange(
+            optimistic = { it.copy(model = model) },
+            call = { api.setModel(sessionId, model) },
+        )
+    }
+
+    /**
+     * Effort switch, flavor-routed: claude → `POST /effort`; codex/opencode →
+     * `POST /model-reasoning-effort`. Null clears.
+     */
+    fun setEffort(effort: String?) {
+        if (currentFlavor() == "pi") return // Never bypass Pi reconciliation and exclusion.
+        val usesReasoningEffort = currentFlavor() == "codex" || currentFlavor() == "opencode"
+        runConfigChange(
+            optimistic = {
+                if (usesReasoningEffort) it.copy(modelReasoningEffort = effort) else it.copy(effort = effort)
+            },
+            call = {
+                if (usesReasoningEffort) {
+                    api.setModelReasoningEffort(sessionId, effort)
+                } else {
+                    api.setEffort(sessionId, effort)
+                }
+            },
+        )
+    }
+
+    /** Fetch the codex model catalog for the picker (no-op for other flavors). */
+    fun loadModelOptions() {
+        if (currentFlavor() != "codex") return
+        if (codexModels.value is CodexModels.Loading || codexModels.value is CodexModels.Loaded) return
+        codexModels.value = CodexModels.Loading
+        scope.launch {
+            codexModels.value = try {
+                val response = api.getSessionCodexModels(sessionId)
+                val models = response.models
+                if (response.success && models != null) {
+                    CodexModels.Loaded(models)
+                } else {
+                    _events.tryEmit(ChatEvent.Notice(ChatNotice.ModelsLoadFailed(response.error)))
+                    CodexModels.Failed
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.ModelsLoadFailed(error.message)))
+                CodexModels.Failed
+            }
+        }
+    }
+
+    private fun runConfigChange(optimistic: (Session) -> Session, call: suspend () -> Unit) {
+        if (!beginPiConfig()) return
+        sessionStore.updateDetailLocal(sessionId, optimistic)
+        val configJob = scope.launch {
+            try {
+                call()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                // Roll back by rolling forward to server truth (an SSE patch
+                // may have moved other fields since the optimistic write).
+                runCatching { sessionStore.loadSessionDetail(sessionId) }
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.ConfigUpdateFailed(error.message)))
+            }
+        }
+        configJob.invokeOnCompletion { endPiConfig(unknown = false) }
+    }
+
+    private fun buildConfigUi(detail: Session?, summary: SessionSummary?, models: CodexModels): SessionConfigUi {
+        val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
+        val model = detail?.model
+        val modelOptions: List<CatalogOption>?
+        var modelOptionsLoading = false
+        var effort: String? = null
+        var effortOptions: List<CatalogOption>? = null
+
+        when (flavor) {
+            "claude" -> {
+                modelOptions = ModelCatalog.claudeModelOptions(model)
+                effort = detail?.effort
+                effortOptions = ModelCatalog.claudeEffortOptions(effort)
+            }
+            "codex" -> {
+                when (models) {
+                    is CodexModels.Loaded -> {
+                        modelOptions = models.models.map { summaryRow ->
+                            CatalogOption(
+                                value = summaryRow.id,
+                                label = summaryRow.displayName + if (summaryRow.isDefault) " · default" else "",
+                            )
+                        }
+                        val selected = models.models.firstOrNull { it.id == model }
+                            ?: models.models.firstOrNull { it.isDefault }
+                        val efforts = selected?.supportedReasoningEfforts.orEmpty()
+                        if (efforts.isNotEmpty()) {
+                            effort = detail?.modelReasoningEffort
+                            effortOptions = listOf(CatalogOption(null, "Default")) + efforts.map { level ->
+                                CatalogOption(level, level.replaceFirstChar { it.uppercaseChar() })
+                            }
+                        }
+                    }
+                    is CodexModels.Loading -> {
+                        modelOptions = emptyList()
+                        modelOptionsLoading = true
+                    }
+                    else -> modelOptions = emptyList()
+                }
+            }
+            else -> modelOptions = null // Generic fallback: hide the picker.
+        }
+
+        return SessionConfigUi(
+            flavor = flavor,
+            active = detail?.active ?: summary?.active ?: false,
+            controlledByUser = terminalControlled(detail),
+            permissionMode = detail?.permissionMode,
+            permissionModes = PermissionModes.forFlavor(flavor),
+            model = model,
+            modelOptions = modelOptions,
+            modelOptionsLoading = modelOptionsLoading,
+            effort = effort,
+            effortOptions = effortOptions,
+        )
+    }
+
+    // ------------------------------------------------------------- internals --
+
+    private suspend fun awaitWindowStore(): MessageWindowStore =
+        windowStore.filterNotNull().first()
+
+    private fun currentDetail(): Session? =
+        sessionStore.currentDetail(sessionId)
+
+    private fun currentFlavor(): String? =
+        currentDetail()?.metadata?.flavor
+            ?: sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.metadata?.flavor
+
+    private class SessionLiveState(val active: Boolean, val thinking: Boolean)
+
+    private fun currentSessionState(): SessionLiveState {
+        val detail = currentDetail()
+        if (detail != null) return SessionLiveState(detail.active, detail.thinking)
+        val summary = sessionStore.sessions.value.firstOrNull { it.id == sessionId }
+        return SessionLiveState(summary?.active ?: false, summary?.thinking ?: false)
+    }
+
+    private fun sessionStateFlow() = combine(
+        sessionStore.sessionDetail(sessionId),
+        summaryFlow(),
+    ) { detail, summary ->
+        SessionLiveState(
+            active = detail?.active ?: summary?.active ?: false,
+            thinking = detail?.thinking ?: summary?.thinking ?: false,
+        )
+    }
+
+    private fun summaryFlow() = sessionStore.sessions
+        .map { list -> list.firstOrNull { it.id == sessionId } }
+        .distinctUntilChanged()
+
+    private suspend fun restoreDraft() {
+        if (draftReady.isCompleted) return
+        try {
+            val draft = drafts?.load(sessionId)
+            if (composerDraft.value.text.isEmpty() && draft != null) replaceComposerTextRaw(draft)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Ordinary chat remains usable when local draft storage fails.
+        } finally {
+            draftReady.complete(Unit)
+        }
+    }
+
+    private fun pipelineInputs(values: Array<Any?>): PipelineInputs {
+        @Suppress("UNCHECKED_CAST")
+        return PipelineInputs(
+            window = values[0] as MessageWindowState,
+            detail = values[1] as Session?,
+            summary = values[2] as SessionSummary?,
+            machines = values[3] as List<Machine>,
+            detailLoadFailed = values[4] as Boolean,
+            permissionOverrides = values[5] as Map<String, PermissionRowOverride>,
+            translateInputByDefault = values[6] as Boolean,
+        )
+    }
+
+    // ------------------------------------------------------------- pipeline --
+
+    private fun initialState() = ChatUiState(
+        sessionId = sessionId,
+        header = ChatHeaderUi(title = sessionId.take(8), subtitle = null, active = false, thinking = false),
+        flavor = null,
+        basePath = null,
+        blocks = emptyList(),
+        permissionOverrides = emptyMap(),
+        hasMore = false,
+        isLoadingOlder = false,
+        isSyncingTail = true,
+        isInitialLoading = true,
+        loadFailed = false,
+        warning = null,
+        tailRevision = 0,
+    )
+
+    private fun buildUiState(inputs: PipelineInputs): ChatUiState {
+        val window = inputs.window
+
+        // Queued-not-yet-invoked rows belong to the composer bar, not the
+        // thread — shared predicate with the window store, like the web.
+        val visibleMessages = window.messages.filter { !it.isQueuedForInvocation }
+
+        val normalized = ArrayList<NormalizedMessage>(visibleMessages.size)
+        val seen = HashSet<String>(visibleMessages.size * 2)
+        for (message in visibleMessages) {
+            if (!seen.add(message.id)) continue
+            val cached = normalizeCache[message.id]
+            if (cached != null && cached.source === message) {
+                cached.normalized?.let(normalized::add)
+                continue
+            }
+            // Re-attach the window row's client-side status after normalizing
+            // the bare wire (web parity: `normalize.ts` copies `message.status`
+            // onto the normalized row). Without this, failed sends never render
+            // as failed and tap-to-retry can't trigger. Memo-safe: status
+            // changes always allocate a new row instance (B-M2c contract).
+            val bare = normalizeDecryptedMessage(message.wire)
+            val rowStatus = message.status
+            val next = if (bare is NormalizedMessage.User && rowStatus != null) {
+                bare.copy(status = rowStatus.wire)
+            } else {
+                bare
+            }
+            normalizeCache[message.id] = NormalizeCacheEntry(message, next)
+            next?.let(normalized::add)
+        }
+        normalizeCache.keys.retainAll(seen)
+
+        val agentState = inputs.detail?.agentState
+        val reduced = reduceChatBlocks(normalized, agentState)
+        val visibleBlocks = buildVisibleChatBlocks(
+            filterEmptyReasoning(reduced.blocks),
+            ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups),
+        )
+        previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()
+        inspection.update(visibleBlocks, window.epoch)
+        val sources = visibleBlocks.mapNotNull { block ->
+            when (block) {
+                is AgentTextBlock -> block.text
+                is AgentReasoningBlock -> block.text
+                is ToolCallBlock -> planProposalMarkdown(block.tool)
+                else -> null
+            }
+        }.toSet()
+        // buildUiState runs on pipelineDispatcher, before these rows reach UI.
+        markdownCache.prepare(sources - previousMarkdownSources)
+        previousMarkdownSources = sources
+
+        prunePermissionOverrides(agentState, inputs.permissionOverrides)
+
+        val isEmpty = visibleBlocks.isEmpty()
+        // syncGeneration 0 = no tail sync has even begun (the moment between
+        // open and syncTail) — still "loading", never a flash of empty state.
+        val syncSettled = !window.isSyncingTail && window.syncGeneration > 0
+        val flavor = inputs.detail?.metadata?.flavor ?: inputs.summary?.metadata?.flavor
+        // Composer-strip context readout rides the session-level usage
+        // projection; the window falls back to a flavor/model estimate when
+        // the usage signal omits one.
+        val contextUsage = ContextUsage.indicator(
+            usage = reduced.latestUsage,
+            sessionModel = inputs.detail?.model,
+            flavor = flavor,
+        )
+        return ChatUiState(
+            sessionId = sessionId,
+            header = buildHeader(inputs),
+            flavor = flavor,
+            basePath = inputs.detail?.metadata?.path ?: inputs.summary?.metadata?.path,
+            blocks = transcriptProjection.project(visibleBlocks),
+            messageAggregates = aggregateResponseGroups(visibleBlocks),
+            processSteps = visibleBlocks.filterIsInstance<ToolCallBlock>().filter(::opensToolProcess)
+                .associate { it.id to it.children.size },
+            permissionOverrides = inputs.permissionOverrides,
+            hasMore = window.hasMore,
+            isLoadingOlder = window.isLoadingMore,
+            isSyncingTail = window.isSyncingTail,
+            isInitialLoading = isEmpty && !syncSettled && window.warning == null,
+            loadFailed = isEmpty && syncSettled &&
+                (window.warning != null || inputs.detailLoadFailed),
+            warning = window.warning,
+            tailRevision = window.tailRevision,
+            historyVersion = window.historyVersion,
+            messagesVersion = window.messagesVersion,
+            requiresLatestReset = window.requiresLatestReset,
+            readThroughRevision = window.readThroughRevision,
+            renderedReadState = SessionReadState.merge(inputs.detail?.readState, inputs.summary?.readState),
+            contextUsage = contextUsage,
+        )
+    }
+
+    // Web's assistant-ui drops blank reasoning parts; hide them before native
+    // presentation too, including in nested agent processes.
+    private fun filterEmptyReasoning(blocks: List<ChatBlock>): List<ChatBlock> =
+        blocks.filterNot { it is AgentReasoningBlock && it.text.isBlank() }.onEach { block ->
+            if (block is ToolCallBlock && block.children.isNotEmpty()) {
+                block.children = filterEmptyReasoning(block.children)
+            }
+        }
+
+    /** A settled request (gone from `agentState.requests`) drops its override. */
+    private fun prunePermissionOverrides(
+        agentState: AgentState?,
+        overrides: Map<String, PermissionRowOverride>,
+    ) {
+        if (overrides.isEmpty()) return
+        // A missing agentState means the detail is (re)loading, not that the
+        // requests settled — never prune on absence of evidence.
+        if (agentState == null) return
+        val pendingIds = agentState.requests?.keys ?: emptySet()
+        val stale = overrides.keys.filter { it !in pendingIds }
+        if (stale.isEmpty()) return
+        permissionOverrides.update { current -> current - stale.toSet() }
+    }
+
+    private fun buildHeader(inputs: PipelineInputs): ChatHeaderUi {
+        val detail = inputs.detail
+        val summary = inputs.summary
+
+        // Detail first — the fresher source once loaded (this pipe patches it
+        // live); a detail without usable metadata falls through to the list
+        // summary, then to the id prefix (`getSessionTitle` cascade).
+        val title = detail?.let(::detailTitle)
+            ?: summary?.let(SessionListViewModel::sessionTitle)
+            ?: sessionId.take(8)
+
+        val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
+        val machineId = detail?.metadata?.machineId ?: summary?.metadata?.machineId
+        val machineLabel = machineId?.let { id ->
+            val metadata = inputs.machines.firstOrNull { it.id == id }?.metadata
+            metadata?.displayName?.takeIf { it.isNotBlank() } ?: metadata?.host ?: id.take(8)
+        }
+        val worktree = (detail?.metadata?.worktree ?: summary?.metadata?.worktree)
+            ?.let { it.name.ifBlank { it.branch } }
+        val subtitle = listOfNotNull(flavor?.let(Flavors::label), machineLabel, worktree)
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString(" · ")
+
+        return ChatHeaderUi(
+            title = title,
+            subtitle = subtitle,
+            flavor = flavor,
+            name = detail?.metadata?.name ?: summary?.metadata?.name,
+            active = detail?.active ?: summary?.active ?: false,
+            thinking = detail?.thinking ?: summary?.thinking ?: false,
+            translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
+        )
+    }
+
+    /** Detail title cascade; null when the metadata carries nothing usable. */
+    private fun detailTitle(detail: Session): String? {
+        val metadata = detail.metadata ?: return null
+        metadata.name?.takeIf { it.isNotEmpty() }?.let { return it }
+        metadata.summary?.text?.takeIf { it.isNotEmpty() }?.let { return it }
+        metadata.promptTitle?.takeIf { it.isNotEmpty() }?.let { return it }
+        return metadata.path.split('/').lastOrNull { it.isNotEmpty() }
+    }
+
+    private companion object {
+        /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
+        const val PIPELINE_INTERVAL_MS: Long = 100
+
+        const val DRAFT_SAVE_DEBOUNCE_MS: Long = 300
+
+        /** Bounded wait for a resumed Pi runtime to become native-verifiable. */
+        const val PI_DELIVERY_READY_TIMEOUT_MS: Long = 20_000
+
+        const val PI_DELIVERY_POLL_MS: Long = 250
+
+        /** Bound the pre-handoff wait so a dead window cannot hold input forever. */
+        const val PI_WINDOW_READY_TIMEOUT_MS: Long = 5_000
+
+        /** Only an imminent scheduled message blocks; future work does not. */
+        const val PI_CONFIG_SCHEDULE_GUARD_MS: Long = 15_000
+
+        fun Exception.isSessionInactive(): Boolean =
+            this is ApiError && status == 409 && code == "session_inactive"
+
+        /**
+         * Codex-style approval UX (`PermissionFooter.isCodexSession`): codex
+         * family or cursor flavor, or a codex-dialect tool name.
+         */
+        fun isCodexPermissionUx(flavor: String?, toolName: String?): Boolean =
+            Flavors.isCodexFamily(flavor) ||
+                flavor == "cursor" ||
+                toolName?.let { name ->
+                    name.startsWith("Codex") || name.startsWith("Gemini") ||
+                        name.startsWith("OpenCode") || name.startsWith("Copilot") ||
+                        name.startsWith("Cursor")
+                } == true
+    }
+}

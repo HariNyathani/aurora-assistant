@@ -1,0 +1,3 @@
+/docs/  /docs/aurora/setup  301
+/docs   /docs/aurora/setup  301
+/docs/*  /docs/:splat  200

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Aurora">
+  <rect id="tile" width="128" height="128" rx="26" fill="#11162d"/>
+  <path id="crest" fill="#a0f3de" d="M 19,80 C 31,44 46,34 61,44 C 71,50 76,65 86,65 C 95,65 102,53 110,37 C 103,68 93,82 82,82 C 67,83 61,63 49,62 C 40,61 30,68 19,80 Z"/>
+  <path id="trail" fill="#a9a4ff" d="M 19,96 C 34,77 46,72 57,80 C 66,86 72,96 83,96 C 94,95 103,85 110,71 C 104,94 94,107 81,107 C 66,108 57,94 45,92 C 37,90 29,92 19,96 Z"/>
+</svg>
