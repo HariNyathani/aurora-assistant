@@ -1,58 +1,70 @@
-# Aurora
+<div align="center">
+  <img src="assets/aurora/mark.svg" width="112" height="112" alt="Aurora ribbon mark">
+  <h1>Aurora</h1>
+  <p><strong>Your AI. Your models. Your infrastructure.</strong></p>
+</div>
 
-**Your AI. Your models. Your infrastructure.**
+Aurora is a self-hosted personal AI assistant for Android phones and tablets. Draft a message on your device, choose a model and reasoning effort, and run a native Pi session on your own machine. Your Hub stores the conversation and streams updates to your devices.
 
-Aurora is a self-hosted personal AI assistant for Android phones and tablets. Start a draft on the device, choose a model and reasoning effort on your Runner, and return to conversations stored on the Hub you operate. Aurora is an independently maintained derivative of [HAPI](https://github.com/tiann/hapi) with a Pi-focused Android workflow and the Aurora Glass design system.
+Aurora builds on HAPI's remote-agent stack with a Pi-focused Android experience and the Aurora Glass design system. [Original Aurora artwork](assets/aurora/README.md)
+
+[Build from source](#build-from-source) · [Engineering contributions](#engineering-contributions) · [Verification](#verification)
 
 ## What you can do
 
-- **Start locally.** Write and attach files before creating a remote session. First-send recovery protects the draft when setup or delivery needs attention.
-- **Choose the effective model.** Configure the provider-qualified model and reasoning effort together. Aurora verifies what Pi applied before reopening message delivery.
-- **Pick up a conversation.** Search the history drawer, open an archived conversation and continue on a phone or tablet. Aurora Glass gives wide screens a bounded reading column and keeps the composer within reach.
-- **Work with tools and media.** Follow tool activity and source links, share images with a compatible model, and attach supported documents. Connect optional research or memory tools on the Runner you control.
+- **Start on your device.** Draft a message and add attachments before creating a remote session. The app preserves the draft through first-send failures.
+- **Configure the model that actually runs.** Choose a provider-qualified Pi model and a supported reasoning level. Aurora reads back the effective settings before resuming delivery.
+- **Return to your work.** Search conversation history, reopen an archived session, and follow streamed replies, tool activity and citations. On tablets, Aurora Glass keeps the transcript at a readable width and the composer within reach.
+- **Bring your own tools.** Send images to compatible models and attach supported documents. Optional research and memory tools run on your Runner.
 
 ## Demonstrations
 
-| Surface | Planned synthetic demonstration |
+| Phone | Tablet |
 | --- | --- |
-| Phone | New Chat and model configuration in Aurora Glass |
-| Tablet | Landscape conversation with a bounded transcript and composer |
-
-Screenshot placeholders. The demonstrations will use generated conversations with fictional workspaces and attachments.
+| *Demo placeholder*<br>New Chat and native Pi configuration | *Demo placeholder*<br>Landscape conversation and composer |
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-    Android["Android client<br/>Compose and local drafts"]
-    Web["Web and PWA"]
-    Hub["Self-hosted Hub<br/>Bun, Hono, SQLite"]
-    Runner["Runner on your machine"]
-    Pi["Native Pi runtime"]
-    Provider["Selected model provider"]
-    Tools["Optional research, memory and media tools"]
-    Android <-->|"Authenticated REST and SSE"| Hub
-    Web <-->|"Authenticated REST and SSE"| Hub
-    Hub <-->|"Socket.IO and RPC"| Runner
+flowchart TD
+    Android["Android<br/>Compose · local drafts"]
+    Web["Web / PWA<br/>React"]
+    Hub["Self-hosted Hub<br/>Hono · SQLite"]
+    Runner["Runner<br/>Bun · TypeScript"]
+    Pi["Native Pi"]
+    Provider["Model provider"]
+    Tools["Optional research<br/>and memory tools"]
+
+    Android <-->|"Authenticated REST / SSE"| Hub
+    Web <-->|"Authenticated REST / SSE"| Hub
+    Hub <-->|"Socket.IO / RPC"| Runner
     Runner <-->|"Native RPC"| Pi
     Pi <--> Provider
     Pi <--> Tools
 ```
 
-Android uses Kotlin, Jetpack Compose, Material 3, DataStore and OkHttp. The Hub and Runner use Bun and TypeScript, with Hono, SQLite, Socket.IO and Zod. The inherited web client uses React and Vite. Pi and model providers are separate installations.
+The Hub brokers authenticated access, persists sessions and streams updates. The Runner starts Pi in the selected workspace, and Pi calls the configured provider and tools. [Client API contract](docs/api/client-contract/index.md)
 
 ## Engineering contributions
 
-| Attribution | What it covers |
+1. **Local-first message delivery and recovery.** Aurora implements the Android draft-to-session handoff. A durable first-send journal tracks session creation, configuration, attachment upload and message delivery. When a response is lost, the app retains the draft and avoids an automatic re-spawn or resend until the outcome is known. [First-send state model](android/app/src/main/kotlin/app/hapi/companion/feature/newchat/FirstSend.kt)
+2. **Verified native model and reasoning configuration.** Aurora implements a journaled Android transaction for model and effort changes and extends provider-qualified discovery through the inherited Pi integration. It reads back the effective pair from Pi, surfaces partial application and keeps delivery blocked while the outcome is uncertain. [Android configuration transaction](android/app/src/main/kotlin/app/hapi/companion/feature/chat/PiConfigurationTransaction.kt)
+3. **Protected remote execution and synchronization.** Aurora extends HAPI's Pi launcher and session synchronization. With the protected policy enabled, startup probes the native structured-prompt contract and binds launch to the verified runtime. Android reconciles session state across refreshes and streamed updates. Aurora also implements optional origin-scoped Cloudflare Access headers and extends sanitized Hub diagnostics. [Runtime verification](cli/src/pi/promptCapability.ts) · [Android sync routing](android/core/data/src/main/kotlin/app/hapi/data/sse/SyncEventRouter.kt)
+
+HAPI provides the Hub and Runner, authenticated REST and SSE, shared protocol, Android and web foundations, and the streaming, approvals and attachment infrastructure. Aurora independently implements the Android workflows above and the Aurora Glass experience, including the searchable history drawer and adaptive reading layout. The personal deployment integrated separately installed research and memory tools, including ECC. Tool and provider configuration are operator-supplied.
+
+## Technology stack
+
+| Layer | Technology |
 | --- | --- |
-| **Inherited from HAPI** | Hub and Runner, shared protocol, authenticated REST and SSE, SQLite persistence, Android and web client foundations, Pi session integration, streaming, approvals and attachments. |
-| **Implemented in Aurora** | Local New Chat drafts and first-send recovery, model and effort verification with delivery gates, Aurora Glass, the searchable Android history drawer, phone and tablet reading layouts, and optional origin-scoped Cloudflare Access credentials for Android. |
-| **Extended in Aurora** | Session synchronization across refresh and streaming updates, provider-qualified model discovery and defaults, protected native Pi execution, and sanitized Hub request and error reporting. |
-| **Integrated in the personal deployment** | Tool-based research and citations, ECC-backed memory and image or text-PDF workflows. Research and memory use separately installed tools and operator configuration. The repository does not include a private workspace or a new memory engine. |
+| Android | Kotlin, Jetpack Compose, Material 3, DataStore, OkHttp |
+| Hub and Runner | Bun, TypeScript, Hono, SQLite, Socket.IO, Zod |
+| Web and PWA | React, Vite |
+| Agent | Native Pi with operator-configured model providers |
 
-## Build and self-host
+## Build from source
 
-Use [the source setup guide](docs/aurora/setup.md) and [the example environment](docs/aurora/hub.env.example). From this checkout with Bun 1.4.5:
+From the repository root with Git and Bun 1.4.5:
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
@@ -62,33 +74,49 @@ bun run --cwd hub generate:embedded-web-assets
 bun cli/src/index.ts --help
 ```
 
-Android local development requires JDK 17 and the Android SDK Platform 36. Use the included wrapper from [android](android):
+For local Android development, use JDK 17 and Android SDK Platform 36:
 
 ```sh
 cd android
-./gradlew :app:testDebugUnitTest :core:data:testDebugUnitTest :core:protocol:test
+./gradlew :app:assembleDebug
 ```
 
-See the setup guide for the debug build, isolated Hub and Runner, and manual HTTPS pairing. The repository retains the inherited application ID for source compatibility. Install development builds only on a disposable test target. An independently signed Aurora APK with its own ID is a separate milestone.
+The setup guide covers an isolated loopback Hub and Runner, separate Pi installation and manual HTTPS pairing. The debug build uses the inherited application ID, so use a disposable test target. [Source setup guide](docs/aurora/setup.md) · [Example environment](docs/aurora/hub.env.example)
 
 ## Verification
 
-The R2 source staging runs reported **1,726 passing tests** across Android JVM (988 across app, data and protocol), Hub (256), CLI (361) and web (121). The earlier personal build separately recorded 888 Android JVM passes and owner acceptance on a phone and tablet. See [verification](docs/aurora/verification.md) for the focused checks on the publication candidate.
+| Milestone | Recorded evidence |
+| --- | --- |
+| Personal release | **888 passing Android app JVM tests** and owner acceptance on two physical devices, a phone and a tablet. |
+| R2 source staging | **1,726 reported component test passes** across Android JVM, Hub, CLI and web. |
+| R3 publication candidate | **260 focused test passes** and **five standalone targets compiled**. Standalone runtime verification was performed on **Linux x64**. Gradle generated **63 renderer assets** that matched the R2 files byte for byte. |
 
-## Security and data
+The numbers describe separate builds and verification scopes and may overlap. [Verification details](docs/aurora/verification.md)
 
-The Android client connects to a Hub chosen by the operator. The Hub stores session history and attachments. The Runner and enabled tools execute with the Runner account's permissions. Selected external providers or tools can receive messages, documents and other context needed for a request. Review each provider's data handling.
+## Security boundaries
 
-Optional Cloudflare Access headers are scoped to the paired HTTPS origin. Hub authentication remains separate. Keep the Hub token, edge credentials, per-provider keys and state directories private. See the [trust boundaries and deployment setup](docs/aurora/setup.md#trust-boundaries).
+- **Hub and edge.** Your Hub stores conversation history and attachments. The Hub token grants access to its namespace. A TLS-terminating edge can see the traffic.
+- **Runner.** Pi and extensions execute with the Runner account's filesystem and process permissions. Protected prompt admission verifies a runtime capability. Operating-system permissions define the execution boundary.
+- **Provider and tools.** The selected provider and enabled tools can receive messages, documents and context required for a request.
+- **Pairing.** Optional Cloudflare Access credentials are sent only to the paired HTTPS origin. Hub authentication uses its own credentials.
 
-## Limitations and roadmap
+[Deployment trust boundaries](docs/aurora/setup.md#trust-boundaries)
 
-Aurora's Android workflow centers on Pi. Model availability and supported reasoning levels depend on the Runner and provider. The accepted personal release has known gaps in launcher restoration, tablet portrait and some accessibility cases, network handover during streaming, and scanned PDF support. Memory retirement is a recall policy. Stored records can remain readable to an authorized operator.
+## Known limitations
 
-Next steps include public demo screenshots, a device pairing rehearsal, coverage for remaining Android interactions, and a separately identified and signed Android distribution.
+- The primary Android workflow is Pi. Model availability and reasoning levels depend on the provider. Personal-release device acceptance covered in-provider switching.
+- Known Android gaps include launcher restoration, tablet portrait and some accessibility cases, network handover during streaming, and scanned PDF support.
+- Memory retirement governs recall. Stored records may remain accessible to an authorized operator.
+- This is a source preview. Public APK signing and application identity, standalone binary distribution, and runtime checks on the other compiled platforms are separate milestones.
+
+## Support and reporting
+
+Use this repository's **Issues** tab for Aurora bugs, feature requests and reproducible setup problems. Include the source revision, affected component, platform and a synthetic reproduction. Omit credentials, private Hub URLs, workspace paths, and conversation data. [Contribution guide](CONTRIBUTING.md)
+
+Use GitHub's private reporting form for vulnerabilities. [Security policy](SECURITY.md)
 
 ## License and upstream
 
-Aurora's covered source is available under [AGPL-3.0-only](LICENSE). It derives from [HAPI v0.36.7](https://github.com/tiann/hapi/tree/4e36c995d9fb7fa31d966503a038ebd9798d698f). Thanks to weishu, the HAPI contributors and the Happy authors credited in the [inherited CLI NOTICE](cli/NOTICE).
+Aurora is an independently maintained derivative of HAPI v0.36.7. Its covered source is licensed under AGPL-3.0-only. Credit goes to weishu, the HAPI contributors, and Kirill Dubovitskiy and the Happy authors. Third-party components retain their respective terms. [License](LICENSE) · [Upstream HAPI source](https://github.com/tiann/hapi/tree/4e36c995d9fb7fa31d966503a038ebd9798d698f) · [Inherited CLI NOTICE](cli/NOTICE)
 
-See [provenance](PROVENANCE.md), [modifications](CHANGELOG.md), [third-party notices](THIRD_PARTY_NOTICES.md) and the [source distribution policy](docs/aurora/corresponding-source.md).
+[Source provenance](PROVENANCE.md) · [Modification history](CHANGELOG.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Corresponding source and distribution](docs/aurora/corresponding-source.md)

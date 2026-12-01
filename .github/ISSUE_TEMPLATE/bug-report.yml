@@ -6,41 +6,40 @@ body:
   - type: markdown
     attributes:
       value: |
-        Describe the Aurora issue with synthetic data. Remove personal paths, Hub URLs, credentials and private conversation content.
+        Use this form for Aurora bugs and reproducible setup problems. For vulnerabilities, use the Security tab and select Advisories → Report a vulnerability.
+
+        Use synthetic data. Remove credentials, private Hub URLs, workspace paths and conversation content.
 
   - type: input
     id: version
     attributes:
-      label: What version of Aurora is running?
-      description: Copy the output of `hapi --version`
+      label: Source revision and affected component
+      description: Include the commit SHA and the affected component, such as Android, Hub, Runner or web.
     validations:
       required: true
   - type: input
     id: platform
     attributes:
-      label: What platform is your computer?
-      description: |
-        For MacOS and Linux: copy the output of `uname -mprs`
-        For Windows: copy the output of `"$([Environment]::OSVersion | ForEach-Object VersionString) $(if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" })"` in the PowerShell console
+      label: Platform and tool versions
+      description: Include the relevant OS or Android version, architecture, and Bun or Pi version.
   - type: textarea
     id: actual
     attributes:
       label: What issue are you seeing?
-      description: Please include the full error messages and prompts with PII redacted. If possible, please provide text instead of a screenshot. 
+      description: Include the relevant error text with sensitive details removed.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: What steps can reproduce the bug?
-      description: Explain the bug and provide a code snippet that can reproduce it. Include synthetic inputs and the relevant source revision.
+      description: Provide the smallest set of steps and synthetic inputs that reproduce the issue.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
       label: What is the expected behavior?
-      description: If possible, please provide text instead of a screenshot.
   - type: textarea
     id: notes
     attributes:

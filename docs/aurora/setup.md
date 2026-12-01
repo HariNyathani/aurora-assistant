@@ -14,7 +14,7 @@ bun run --cwd hub generate:embedded-web-assets
 bun cli/src/index.ts --help
 ```
 
-The preparation command installs the pinned `rg` and `difft` into the ignored `cli/tools/unpacked` directory. It verifies both the upstream archive and the executable, including any cached copy. Setup supports Linux and macOS on x64 and arm64 and Windows on x64. Apple silicon ripgrep 14.1.1 requires Homebrew PCRE2 at `/opt/homebrew/opt/pcre2`. Linux Difftastic requires the GNU libc and C++ runtime. ZIP extraction uses Windows `tar.exe` or `unzip` when preparing a Windows target from Linux or macOS.
+The preparation command installs the pinned `rg` and `difft` into the ignored `cli/tools/unpacked` directory. It verifies both the upstream archive and the executable, including any cached copy. The pinned tools cover Linux and macOS on x64 and arm64 and Windows on x64. R3 standalone runtime verification was on Linux x64. Apple silicon ripgrep 14.1.1 requires Homebrew PCRE2 at `/opt/homebrew/opt/pcre2`. Linux Difftastic requires the GNU libc and C++ runtime. ZIP extraction uses Windows `tar.exe` or `unzip` when preparing a Windows target from Linux or macOS. [Verification details](verification.md)
 
 `bun run build:single-exe` prepares the same native inputs plus the pinned tunwg helper for the build target. Add `:all` to the script name to compile all five targets. See the [third-party notices](../../THIRD_PARTY_NOTICES.md) and [corresponding-source inventory](./corresponding-source.md) before redistributing a build.
 

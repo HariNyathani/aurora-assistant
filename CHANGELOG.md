@@ -2,6 +2,11 @@
 
 Aurora is independently maintained and derived from HAPI v0.36.7. See [PROVENANCE.md](PROVENANCE.md) for the inherited source and attribution.
 
+## 2026-12-01 · Source repository presentation
+
+- Added the original Aurora mark to the README and refined the architecture, engineering contributions, and setup guidance.
+- Documented the distinct historical and source-candidate verification results and clarified public issue and private vulnerability reporting.
+
 ## 2026-12-01 · Source publication candidate
 
 - Replaced the inherited native archives with verified upstream ripgrep and Difftastic releases and pinned optional tunwg inputs.

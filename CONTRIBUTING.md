@@ -1,6 +1,6 @@
-# Contributing to HAPI
+# Contributing to Aurora
 
-Thank you for your interest in contributing to HAPI! We welcome bug fixes, feature suggestions, and thoughtful contributions from the community.
+Aurora welcomes focused bug fixes, feature suggestions, and documentation improvements.
 
 ## Code of Conduct
 
@@ -35,17 +35,13 @@ We do not accept oversized pull requests that introduce large features all at on
 
 ## Bug Reports
 
-Bug reports are always welcome! When reporting a bug, please include:
+Use GitHub Issues for Aurora bugs and reproducible source setup problems. Include the source revision, affected component, platform and relevant tool versions. Describe the expected and actual behavior with synthetic reproduction steps. Share only the relevant, sanitized log excerpts or screenshots. Omit credentials, private Hub URLs, workspace paths, and conversation content.
 
-- A clear description of the issue
-- Steps to reproduce
-- Expected vs actual behavior
-- Your environment (OS, Node/Bun version, etc.)
-- Any relevant logs or screenshots
+Report vulnerabilities privately. [Security policy](SECURITY.md)
 
 ## Feature Requests
 
-Have an idea to improve HAPI? Open an issue with:
+Open an Aurora feature request describing the following.
 
 - A clear description of the feature
 - The problem it solves
@@ -53,17 +49,7 @@ Have an idea to improve HAPI? Open an issue with:
 
 ## Getting Started
 
-1. Fork and clone the repository
-2. Install Bun 1.4.4, then install dependencies from the repo root:
-   ```bash
-   bun install
-   ```
-3. Start development:
-   ```bash
-   bun run dev
-   ```
-
-See the [README](README.md) for more build options.
+Fork and clone the repository and follow the checkout, isolated runtime and Android toolchain instructions. [Source setup](docs/aurora/setup.md)
 
 From the repo root, `bun typecheck` checks CLI, Hub, Web, and Relay;
 `bun run test` runs CLI/Web Vitest and Hub/Shared/Relay Bun tests. Native
@@ -75,4 +61,4 @@ affected links and anchors in the generated site.
 
 ## Questions?
 
-If you have questions, feel free to open an issue. We're here to help!
+Check the source setup guide and search existing issues first. For a reproducible Aurora setup question, open an issue with the same details as a bug report.
